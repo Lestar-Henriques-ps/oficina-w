@@ -1,0 +1,29 @@
+name: willian
+
+services:
+  app:
+    image: willian-oficina:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    init: true
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4319"
+      WILLIAN_DATA_DIR: /app/data
+      WILLIAN_CONTAINER: "1"
+      WILLIAN_PUBLIC_PORT: "${DOCKER_PORT:-4319}"
+    ports:
+      - "127.0.0.1:${DOCKER_PORT:-4319}:4319"
+    volumes:
+      - type: bind
+        source: ./data
+        target: /app/data
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

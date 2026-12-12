@@ -1,0 +1,28 @@
+# Only application sources and dependency manifests enter the build context.
+**
+!Dockerfile
+!.dockerignore
+!package.json
+!package-lock.json
+!index.html
+!vite.config.js
+!src/
+!src/**
+!public/
+!public/**
+!server/
+!server/**
+
+# Keep credentials and runtime files excluded even if placed below a source folder.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.pfx
+**/*.p12
+**/*.sqlite
+**/*.sqlite-*
+**/*.db
+**/node_modules/
+**/data/
+**/artifacts/
