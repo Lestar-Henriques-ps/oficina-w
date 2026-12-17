@@ -1,6 +1,30 @@
 # Oficina
 
-Central de operação para oficinas, com **conversa por voz, texto e imagens** como tela principal. Reúne atendimento, OS em PDF, estoque, comissões, fornecedores, clientes e planilhas.
+Central de operação para oficinas, com **conversa por voz, texto e imagens** como tela principal. Reúne atendimento, OS em PDF, estoque por filial, compras, financeiro, PDV, comissões, pista, checklists, produtividade, clientes e planilhas editáveis.
+
+## Expansão operacional — 0.3.0
+
+A identidade visual existente foi preservada. O menu começa nas seções, tem um único controle de recolher no rodapé e o botão de expandir no topo. As configurações usam a largura disponível e a biblioteca de planilhas fica recolhida por padrão.
+
+| Área | Fluxo disponível |
+| --- | --- |
+| Compras | Pedidos, recebimentos parciais, rateio de custos e contas a pagar somente do que chegou |
+| Financeiro | Contas, categorias, parcelas, liquidações parciais, saldo e conciliação dos registros anteriores |
+| Caixa / PDV | Abertura, suprimento, sangria, venda com pagamentos divididos, fechamento e diferenças |
+| Filiais | Saldos e reservas por unidade, transferências sem consumir reservas de outra operação |
+| Relatórios | DRE gerencial por competência, DRD/fluxo realizado, margem, ticket e filtros de período/filial |
+| Pista | Boxes, prioridade, prazos e etapa operacional |
+| Checklists | Modelos, campos obrigatórios, fotos e bloqueio de conclusão conforme as regras |
+| Produtividade | Cronômetros, pausas, custo/hora e comparação com tempo previsto por serviço |
+| OS | Fotos, vídeos, PDF, campos próprios e assinatura eletrônica simples com documento preservado |
+| Catálogo | Produtos similares, tempos de serviço e etiquetas em PDF com dimensões configuráveis |
+| Loja | Catálogo público opcional em `/loja`, pedidos, reservas e entrega ligada à venda e ao contas a receber |
+| Acessos | Usuários sem limite fixo, perfis e chaves individuais revogáveis para `/api/v1` |
+| Backups | Exportação completa e histórico diário automático em nuvem, com retenção de 7 dias |
+
+A loja começa desativada. Sua entrega gera venda e conta a receber na mesma transação da baixa de estoque; não presume pagamento. OS concluídas podem gerar parcelas no financeiro. Receitas de OS e vendas não são somadas novamente quando os títulos são liquidados. Registros financeiros antigos permanecem identificados até sua conciliação, sem cópia automática que duplicaria valores.
+
+O assistente consulta os novos módulos e pode propor movimentação na pista, aplicação de checklist, pedido de compra e título financeiro. Essas novas gravações sempre exigem confirmação, inclusive quando atendimentos automáticos estiverem habilitados. Configurações, saldo e regras são conferidos novamente antes da execução.
 
 ## Executar no Windows com Docker
 
@@ -68,9 +92,15 @@ Ollama utiliza um serviço e modelo já instalados. No Docker Desktop, o endere�
 
 ## Planilhas
 
-Importação, visualização por abas, mapeamento e edição de XLSX/CSV, com original preservado. Permite importar estoque, clientes e registros financeiros após uma prévia validada. O mesmo conteúdo não duplica registros nem restaura saldos consumidos. Fórmulas usam o valor calculado salvo no Excel; o aplicativo não recalcula fórmulas. Recalcule no Excel antes de reimportar uma planilha alterada que contenha fórmulas.
+Criação em branco ou por modelo, edição de células, linhas, colunas, cabeçalhos e abas, importação e exportação de XLSX/CSV, com original preservado e histórico das últimas 20 versões. Edição concorrente exige atualização da versão, evitando sobrescrever o trabalho de outra sessão. Permite importar estoque, clientes e registros financeiros após uma prévia validada. O mesmo conteúdo não duplica registros nem restaura saldos consumidos. Fórmulas usam o valor calculado salvo no Excel; o aplicativo não recalcula fórmulas. Recalcule no Excel antes de reimportar uma planilha alterada que contenha fórmulas. Operações estruturais que poderiam deslocar referências de fórmulas são bloqueadas quando não há um motor de cálculo; células comuns e novas abas continuam editáveis.
 
 Limites: 20 MB por arquivo no Docker; 3 MB na V1 da Vercel; até 30 abas, 20 mil linhas e 100 colunas por aba. Arquivos `.xls`, macros ou vínculos externos precisam ser convertidos para uma cópia simples `.xlsx`.
+
+## Veículos e imagens
+
+O cadastro aceita cor, combustível e fotos reais. A consulta por placa usa o contrato documentado da Placa Fipe e precisa de token e saldo do provedor, configurados na própria Oficina. Não consulta dados do proprietário. Sem credencial, o cadastro manual e os veículos já cadastrados continuam disponíveis.
+
+Imagens públicas do modelo podem ser consultadas no Wikimedia Commons, com atribuição e licença, quando há correspondência adequada. São identificadas como ilustrativas: versão e cor podem diferir. A foto enviada pelo usuário tem prioridade. A consulta externa envia somente marca/modelo, nunca placa ou dados do cliente.
 
 ## Syscar, fornecedores e emissão fiscal
 
@@ -78,13 +108,15 @@ O Syscar anuncia integração por API, mas a implementação depende do contrato
 
 Os pedidos de peças são rascunhos com produto, quantidade, veículo e referência da OS quando informados. O link abre o WhatsApp para revisão e envio pelo usuário. Não existe disparo externo automático nesta V1.
 
-A preparação fiscal automática é opcional: ao concluir uma OS com serviços, gera o **rascunho**. Não transmite nem emite NFS-e. Uma integração fiscal real exige emissor, credenciais/certificado e homologação; a V1 não presume esses contratos.
+A Central fiscal permite rascunhos de NF-e, NFS-e, NFC-e, CF-e e documento conjugado, cadastro de dados tributários e importação manual de XML de NF-e com prévia, conferência do destinatário e confirmação de estoque/financeiro. A validação local do XML não substitui a consulta da situação ou da assinatura na SEFAZ.
+
+A preparação fiscal automática é opcional: ao concluir uma OS com serviços, gera o **rascunho**. Não transmite nem emite NFS-e. Uma integração fiscal real exige emissor, credenciais/certificado e homologação; a Oficina não presume esses contratos. Consulta direta à SEFAZ, emissão oficial, boletos bancários, TEF e Sintegra continuam dependentes de provedor, credenciais, certificado, regras fiscais e homologação. Não há emissão, cobrança ou envio automático externo simulado como sucesso.
 
 ## Vercel
 
-A aplicação está preparada para frontend estático e API Node.js 24 na Vercel. **Não publique apenas com SQLite em `/tmp`**: o modo cloud exige PostgreSQL, senha da oficina, segredo de sessão e chave estável de criptografia. O repositório e o projeto serão vinculados quando fornecidos pelo responsável.
+A aplicação está preparada para frontend estático e API Node.js 24 na Vercel. **Não publique apenas com SQLite em `/tmp`**: o modo cloud exige PostgreSQL, senha da oficina, segredo de sessão e chave estável de criptografia. A prévia é publicada em https://oficina-w.vercel.app, vinculada à branch `main`.
 
-Leia [docs/Vercel.md](docs/Vercel.md) e configure as variáveis descritas em `.env.example` no ambiente da Vercel. A V1 usa um espaço privado para uma oficina e persistência transacional de snapshot, com limite de 64 MB. A resposta de sucesso só sai após o commit; erros desfazem a requisição. A autenticação usa cookie HttpOnly e sessão assinada. Não é uma arquitetura de múltiplas empresas/usuários com permissões individuais.
+Leia [docs/Vercel.md](docs/Vercel.md) e configure as variáveis descritas em `.env.example` no ambiente da Vercel. A V1 usa um espaço privado para uma oficina e persistência transacional de snapshot, com limite de 64 MB. A resposta de sucesso só sai após o commit; erros desfazem a requisição. A autenticação usa cookie HttpOnly e sessão assinada. Há usuários com permissões individuais e filiais dentro do mesmo espaço. Empresas independentes com isolamento de banco/tenant, armazenamento de grande volume e escalabilidade de produção dependem da infraestrutura futura da Power Data. O histórico automático guarda a primeira cópia anterior a uma alteração por dia, durante 7 dias; dias sem mudança não criam cópias.
 
 ## Desenvolvimento e verificação
 
@@ -99,9 +131,15 @@ Os testes automatizados usam bases temporárias e não alteram `data`. Há cober
 
 O Docker usa Node sem privilégios de administrador. Dependências transitivas do ExcelJS têm overrides específicos para versões corrigidas, validados por testes de leitura, escrita e importação de XLSX.
 
+## Acessos e API
+
+Administrador e gestor utilizam o assistente operacional. Operação, Financeiro e Consulta têm limites específicos aplicados também no servidor. A senha geral da nuvem continua sendo o acesso do responsável. Localmente, o primeiro usuário deve ser um administrador ativo; depois disso a instalação passa a exigir login.
+
+Chaves em **API de integração** são exibidas apenas na criação e podem ser revogadas. Use `Authorization: Bearer <chave>` e a origem pública exata. Todas as criações em `/api/v1` exigem `Idempotency-Key`; a repetição com o mesmo conteúdo não duplica o registro. O esquema e os exemplos estão na tela da API.
+
 ## Backup local
 
-Pare somente este projeto antes de copiar a pasta `data` inteira:
+A seção **Backups** permite baixar um arquivo `.oficina.gz` com SQLite, planilhas, anexos e as chaves locais necessárias à recuperação das credenciais. O arquivo deve ficar em local protegido. Como alternativa, pare somente este projeto antes de copiar a pasta `data` inteira:
 
 ```powershell
 docker compose --project-name willian stop app

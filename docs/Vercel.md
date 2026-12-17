@@ -26,7 +26,7 @@ Sem as variáveis obrigatórias, a API informa o que falta e permanece bloqueada
 
 ## Como a persistência funciona nesta V1
 
-Cada requisição autenticada adquire uma transação e bloqueia a linha do espaço em `oficina_workspaces`. Ela recupera a cópia persistida, valida o manifesto e as assinaturas dos arquivos, abre um diretório temporário isolado e executa o mesmo domínio usado no Docker.
+Cada requisição autenticada adquire uma transação e bloqueia a linha do espaço em `oficina_workspaces`. Ela recupera a cópia persistida, valida o manifesto e os hashes dos arquivos, abre um diretório temporário isolado e executa o mesmo domínio usado no Docker.
 
 Ao terminar, a função fecha o SQLite, inclui a base e os arquivos originais de planilhas e imagens em uma cópia compactada, salva essa cópia em PostgreSQL e confirma a transação. **A resposta de sucesso só é entregue depois do commit.** Uma resposta HTTP de erro ou falha de persistência descarta as alterações daquela requisição. O diretório temporário é removido ao final.
 
@@ -50,7 +50,7 @@ Esta é uma arquitetura de compatibilidade para demonstrar e operar **uma oficin
 
 O limite padrão de carga das Vercel Functions é 4,5 MB. A V1 mantém margem abaixo desse valor sem depender da opção beta de cargas maiores. Planilhas que cabem no Docker, mas excedem 3 MB, precisam ser divididas para esta prévia. Imagens podem ser reduzidas antes do envio.
 
-A autenticação é de um único espaço com senha compartilhada, adequada à V1 apresentada ao usuário. Contas individuais, permissões por funcionário, recuperação de senha e múltiplas oficinas exigem evolução própria antes de abrir o acesso a uma equipe maior.
+A autenticação protege um espaço de oficina e suas filiais. A versão 0.3 inclui contas individuais com perfis Administrador, Gestor, Operação, Financeiro e Consulta; a senha geral continua como acesso do responsável na nuvem. As restrições são aplicadas no servidor. A recuperação de senha de um funcionário é realizada pelo administrador. Recuperação por e-mail, MFA e empresas independentes com isolamento por tenant continuam pendentes de evolução própria.
 
 ## Verificação local do adaptador de nuvem
 
@@ -66,7 +66,7 @@ Quando a variável está presente, o teste abre conexões concorrentes, cria um 
 
 ## Dados, backups e integrações
 
-O banco local do Docker não é enviado automaticamente para a Vercel. A primeira publicação começa em um espaço próprio; a migração de dados reais deve ser planejada quando o ambiente remoto estiver configurado. Ative os backups do PostgreSQL no provedor e teste a recuperação antes de colocar registros reais de trabalho.
+O banco local do Docker não é enviado automaticamente para a Vercel. A primeira publicação começa em um espaço próprio; a migração de dados reais deve ser planejada quando o ambiente remoto estiver configurado. A aplicação preserva automaticamente a primeira versão anterior a uma alteração de cada dia, com retenção de 7 dias na tabela oficina_workspace_backups. A seção Backups oferece histórico e exportação completa. Dias sem alteração não geram novas cópias. Para produção definitiva, configure também a política independente de backup/recuperação e o armazenamento de anexos da Power Data.
 
 Publicar a interface não ativa automaticamente Syscar, o emissor fiscal ou o envio de mensagens para fornecedores. Essas conexões continuam dependendo das configurações e dos contratos dos respectivos serviços. O status da aplicação identifica o que está conectado e o que ainda é preparação local.
 

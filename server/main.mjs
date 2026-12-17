@@ -8,6 +8,10 @@ import { registerWorkbookRoutes } from './workbooks.mjs';
 import { registerAssistantRoutes } from './assistant.mjs';
 import { registerOperationsRoutes } from './operations.mjs';
 import { registerAttachmentRoutes } from './attachments.mjs';
+import { registerPlatformRoutes } from './platform.mjs';
+import { registerBusinessRoutes } from './business.mjs';
+import { registerWorkshopRoutes } from './workshop.mjs';
+import { registerVehicleImageRoutes } from './vehicle-images.mjs';
 
 const projectDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const writable = new Set(['customers', 'vehicles', 'inventory', 'quotes', 'orders', 'records']);
@@ -19,7 +23,7 @@ function csvValue(value) {
   return `"${content.replaceAll('"', '""')}"`;
 }
 
-export function createApp({ dataDir = process.env.OFICINA_DATA_DIR || process.env.WILLIAN_DATA_DIR || join(projectDir, 'data'), allowedPorts, cloud = false } = {}) {
+export function createApp({ dataDir = process.env.OFICINA_DATA_DIR || process.env.WILLIAN_DATA_DIR || join(projectDir, 'data'), allowedPorts, cloud = false, sessionSecret } = {}) {
   const app = express();
   const store = createStore(resolve(dataDir));
   const normalizedDataDir = process.platform === 'win32' ? resolve(dataDir).toLowerCase() : resolve(dataDir);
@@ -55,17 +59,25 @@ export function createApp({ dataDir = process.env.OFICINA_DATA_DIR || process.en
     }
   });
   app.use(express.json({ limit: '2mb' }));
-  app.get('/api/health', (_req, res) => res.json({ ok: true, app: 'oficina', version: '0.2.0', instanceId, database: cloud ? 'postgresql' : 'sqlite', mode: cloud ? 'cloud' : 'local' }));
+  app.get('/api/health', (_req, res) => res.json({ ok: true, app: 'oficina', version: '0.3.0', instanceId, database: cloud ? 'postgresql' : 'sqlite', mode: cloud ? 'cloud' : 'local' }));
 
-  if (!cloud) app.get('/api/auth/session', (_req, res) => res.json({ required: false, authenticated: true, workshop: 'Oficina' }));
+  const platform = registerPlatformRoutes(app, store, resolve(dataDir), { cloud, sessionSecret });
+  const business = registerBusinessRoutes(app, store, resolve(dataDir), { cloud });
+  const workshop = registerWorkshopRoutes(app, store, resolve(dataDir), { cloud, onStoreFulfillment: entry => business.fulfillStoreOrder(entry) });
+  const transitionOrder = store.transitionOrder;
+  store.transitionOrder = (id, status) => {
+    if (status === 'completed' && store.get('orders', id).status !== 'completed') workshop.service.assertOrderCompletion(id);
+    return transitionOrder(id, status);
+  };
+  registerVehicleImageRoutes(app, store);
   const attachments = registerAttachmentRoutes(app, store, resolve(dataDir));
   const operations = registerOperationsRoutes(app, store, resolve(dataDir));
   const workbooks = registerWorkbookRoutes(app, store, resolve(dataDir), { cloud });
-  const assistant = registerAssistantRoutes(app, store, resolve(dataDir), { resolveAttachments: attachments.resolveAttachments });
+  const assistant = registerAssistantRoutes(app, store, resolve(dataDir), { resolveAttachments: attachments.resolveAttachments, business, workshop: workshop.service });
 
-  app.get('/api/state', (_req, res) => {
+  app.get('/api/state', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ...store.state(), ...(workbooks?.state?.() || {}), ...(assistant?.state?.() || {}), ...(operations?.state?.() || {}), ...(attachments?.state?.() || {}), runtime: { mode: cloud ? 'cloud' : 'local', storage: cloud ? 'postgresql' : 'sqlite', uploadLimitMb: cloud ? 3 : 20 } });
+    res.json(platform.filterState({ ...store.state(), ...business.state(), ...workshop.state(), ...(workbooks?.state?.() || {}), ...(assistant?.state?.() || {}), ...(operations?.state?.() || {}), ...(attachments?.state?.() || {}), ...platform.state(req), runtime: { mode: cloud ? 'cloud' : 'local', storage: cloud ? 'postgresql' : 'sqlite', uploadLimitMb: cloud ? 3 : 20 } }, req));
   });
   app.post('/api/quotes/:id/approve', (req, res) => res.json(store.approveQuote(req.params.id)));
   app.post('/api/quotes/:id/convert', (req, res) => res.json(store.convertQuote(req.params.id)));

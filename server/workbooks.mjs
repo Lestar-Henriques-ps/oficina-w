@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
-export const WORKBOOK_LIMITS = { bytes: 20 * 1024 * 1024, rows: 20000, columns: 100, sheets: 30, cells: 2000000 };
+export const WORKBOOK_LIMITS = { bytes: 20 * 1024 * 1024, rows: 20000, columns: 100, sheets: 30, cells: 2000000, versions: 20 };
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const targets = {
   inventory: {
@@ -172,7 +172,7 @@ export function detectHeader(grid) {
 }
 
 export function suggestMapping(headers, target) {
-  const definition = targets[target];
+  const definition = Object.hasOwn(targets, target) && targets[target];
   if (!definition) throw fail('Destino de importação inválido.');
   const mapping = {};
   for (const [field, synonyms] of Object.entries(definition.fields)) {
@@ -224,17 +224,99 @@ async function decodeWorkbook(buffer, name) {
   return { sheets };
 }
 
+const columnCount = (sheet) => Math.max(sheet.columnCount || 0, 0, ...sheet.grid.map((row) => row.length));
+const hasFormulas = (data) => data.sheets.some((sheet) => sheet.formulaCells.length > 0);
+
 function headersFor(sheet, headerRow) {
-  const columns = Math.max(0, ...sheet.grid.map((row) => row.length));
+  const columns = columnCount(sheet);
   return Array.from({ length: columns }, (_, index) => blank(sheet.grid[headerRow]?.[index]) ? `Coluna ${index + 1}` : String(sheet.grid[headerRow][index]));
+}
+
+export function workbookAccessCategory(data) {
+  if (data.accessCategory === 'financial') return 'financial';
+  return data.sheets.some((sheet) => {
+    if (sheet.template === 'records') return true;
+    const mapping = suggestMapping(headersFor(sheet, sheet.headerRow), 'records');
+    return targets.records.required.every((field) => mapping[field] !== undefined);
+  }) ? 'financial' : 'general';
+}
+
+function validateCellValue(value) {
+  if (!(value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)))) throw fail('O valor deve ser texto, número, booleano ou vazio.');
+  if (typeof value === 'string' && value.length > 32767) throw fail('O texto excede o limite de uma célula do Excel.');
+  return value;
+}
+
+function sheetName(value, otherSheets = [], currentName) {
+  if (typeof value !== 'string') throw fail('Informe o nome da aba.');
+  const name = value.trim();
+  if (!name || name.length > 31 || /[\\/?*\[\]:\u0000-\u001f\u007f]/.test(name) || /^'|'$/.test(name)) throw fail('Use um nome de aba de 1 a 31 caracteres, sem \\, /, ?, *, [, ], : ou apóstrofo nas extremidades.');
+  if (otherSheets.some((sheet) => sheet.name !== currentName && sheet.name.toLocaleLowerCase('pt-BR') === name.toLocaleLowerCase('pt-BR'))) throw fail('Já existe uma aba com esse nome.', 409);
+  return name;
+}
+
+function checkWorkbook(data) {
+  if (!data.sheets.length || data.sheets.length > WORKBOOK_LIMITS.sheets) throw fail('A pasta deve ter de 1 a 30 abas.');
+  let cells = 0;
+  for (const sheet of data.sheets) {
+    checkGrid(sheet.grid, sheet.name);
+    if (columnCount(sheet) > WORKBOOK_LIMITS.columns) throw fail(`A aba “${sheet.name}” excede 100 colunas.`);
+    cells += sheet.grid.length * columnCount(sheet);
+  }
+  if (cells > WORKBOOK_LIMITS.cells) throw fail('A pasta de trabalho excede dois milhões de células. Divida o arquivo.');
+}
+
+function makeSheet(options = {}, otherSheets = []) {
+  const template = options.template ?? 'blank';
+  if (template !== 'blank' && !Object.hasOwn(targets, template)) throw fail('Modelo de planilha inválido.');
+  const count = integer(options.columns, 4, 1, WORKBOOK_LIMITS.columns, 'Quantidade de colunas');
+  let headers = template === 'blank' ? Array.from({ length: count }, (_, i) => `Coluna ${i + 1}`) : exportFields[template].filter(([key]) => key !== 'source').map(([, label]) => label);
+  if (options.headers !== undefined) {
+    if (!Array.isArray(options.headers) || !options.headers.length || options.headers.length > WORKBOOK_LIMITS.columns) throw fail('Informe de 1 a 100 cabeçalhos.');
+    headers = options.headers.map((value, index) => {
+      if (typeof value !== 'string' || value.length > 250) throw fail('Os cabeçalhos devem ser textos de até 250 caracteres.');
+      return value.trim() || `Coluna ${index + 1}`;
+    });
+  }
+  const rows = integer(options.rows, 10, 0, WORKBOOK_LIMITS.rows, 'Quantidade de linhas');
+  const defaults = { blank: 'Planilha 1', inventory: 'Estoque', customers: 'Clientes', records: 'Registros' };
+  const name = sheetName(options.sheetName ?? options.name ?? defaults[template], otherSheets);
+  return { name, template, sourceName: null, grid: [headers, ...Array.from({ length: rows }, () => Array(headers.length).fill(null))], headerRow: 0, columnCount: headers.length, formulaCells: [] };
+}
+
+// All strings are assigned as strings, including =, +, - and @ prefixes. They
+// are never converted to formula objects when exporting a cell editor value.
+async function gridWorkbook(data) {
+  const book = new ExcelJS.Workbook();
+  book.creator = 'Central da Oficina';
+  for (const sheet of data.sheets) {
+    const worksheet = book.addWorksheet(sheet.name, { views: [{ state: 'frozen', ySplit: sheet.headerRow + 1 }] });
+    worksheet.columns = Array.from({ length: columnCount(sheet) }, () => ({ width: 22 }));
+    worksheet.addRows(sheet.grid);
+    worksheet.getRow(sheet.headerRow + 1).eachCell((cell) => {
+      cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF262A32' } };
+    });
+    for (const formula of sheet.formulaCells) {
+      const result = sheet.grid[formula.row]?.[formula.column];
+      worksheet.getCell(formula.row + 1, formula.column + 1).value = { formula: formula.formula, ...(formula.cached && result !== null && result !== undefined ? { result } : {}) };
+    }
+  }
+  book.calcProperties.fullCalcOnLoad = true;
+  return book;
 }
 
 function publicWorkbook(row, data) {
   const content = data || JSON.parse(row.data_json);
   return {
-    id: row.id, name: row.name, size: row.size, createdAt: row.created_at, version: row.version,
+    id: row.id, name: row.name, size: row.size, createdAt: row.created_at, updatedAt: row.updated_at || row.created_at, version: row.version,
+    source: row.source || 'upload', historyLimit: WORKBOOK_LIMITS.versions,
+    accessCategory: workbookAccessCategory(content),
     needsRecalculation: Boolean(row.needs_recalculation),
-    sheets: content.sheets.map((sheet) => ({ name: sheet.name, rowCount: Math.max(0, sheet.grid.length - sheet.headerRow - 1), columnCount: Math.max(0, ...sheet.grid.map((entry) => entry.length)), headerRow: sheet.headerRow, formulaCount: sheet.formulaCells.length })),
+    structureLocked: hasFormulas(content),
+    structureWarning: hasFormulas(content) ? 'Esta pasta contém fórmulas. Para inserir ou remover linhas e colunas ou renomear abas, use o Excel para preservar as referências. Aqui você pode editar valores comuns e criar abas.' : null,
+    layoutWarning: row.editor_mode === 'grid' && row.source !== 'created' ? 'A cópia editada preserva células e abas. Após alterações de estrutura, estilos avançados, gráficos e mesclagens do original não são reproduzidos. O original continua disponível.' : null,
+    sheets: content.sheets.map((sheet) => ({ name: sheet.name, rowCount: Math.max(0, sheet.grid.length - sheet.headerRow - 1), columnCount: columnCount(sheet), headerRow: sheet.headerRow, formulaCount: sheet.formulaCells.length })),
     warning: content.sheets.some((sheet) => sheet.formulaCells.length) ? (row.needs_recalculation ? 'As alterações não recalculam fórmulas. Abra a cópia editada no Excel e salve antes de importar campos calculados.' : 'Fórmulas exibem o último resultado salvo no arquivo. Não são recalculadas aqui.') : null
   };
 }
@@ -300,9 +382,26 @@ export function createWorkbookService(store, dataDir) {
   ); CREATE TABLE IF NOT EXISTS wb_imports (
     signature TEXT PRIMARY KEY, workbook_id TEXT NOT NULL, target TEXT NOT NULL,
     sheet TEXT NOT NULL, created_at TEXT NOT NULL, result_json TEXT NOT NULL
+  ); CREATE TABLE IF NOT EXISTS wb_versions (
+    workbook_id TEXT NOT NULL, version INTEGER NOT NULL, saved_at TEXT NOT NULL,
+    description TEXT NOT NULL, data_json TEXT NOT NULL, edits_json TEXT NOT NULL,
+    needs_recalculation INTEGER NOT NULL DEFAULT 0, editor_mode TEXT NOT NULL DEFAULT 'original',
+    PRIMARY KEY(workbook_id,version)
   );`);
-  const workbookDir = path.join(dataDir, 'workbooks');
   const transaction = (fn) => store.transaction(fn);
+  // Additive, repeatable migrations preserve existing uploads and import hashes.
+  transaction(() => {
+    const columns = new Set(db.prepare('PRAGMA table_info(wb_workbooks)').all().map((column) => column.name));
+    for (const [name, definition] of [['source', "TEXT NOT NULL DEFAULT 'upload'"], ['updated_at', "TEXT NOT NULL DEFAULT ''"], ['editor_mode', "TEXT NOT NULL DEFAULT 'original'"]]) {
+      if (!columns.has(name)) db.exec(`ALTER TABLE wb_workbooks ADD COLUMN ${name} ${definition}`);
+    }
+    const imports = new Set(db.prepare('PRAGMA table_info(wb_imports)').all().map((column) => column.name));
+    if (!imports.has('content_signature')) db.exec("ALTER TABLE wb_imports ADD COLUMN content_signature TEXT NOT NULL DEFAULT ''");
+    db.exec('CREATE INDEX IF NOT EXISTS wb_imports_content ON wb_imports(content_signature)');
+    db.exec(`INSERT OR IGNORE INTO wb_versions(workbook_id,version,saved_at,description,data_json,edits_json,needs_recalculation,editor_mode)
+      SELECT id,version,CASE WHEN updated_at='' THEN created_at ELSE updated_at END,'Versão existente',data_json,edits_json,needs_recalculation,editor_mode FROM wb_workbooks`);
+  });
+  const workbookDir = path.join(dataDir, 'workbooks');
   const read = (id) => {
     const row = db.prepare('SELECT * FROM wb_workbooks WHERE id=?').get(id);
     if (!row) throw fail('Planilha não encontrada.', 404);
@@ -310,30 +409,81 @@ export function createWorkbookService(store, dataDir) {
   };
   const getSheet = (data, name) => {
     const sheet = name ? data.sheets.find((entry) => entry.name === name) : data.sheets[0];
-    if (!sheet) throw fail('Aba não encontrada.', 404);
+    if (!sheet) throw fail('Aba não encontrada. Atualize a planilha para ver as abas atuais.', 404);
     return sheet;
   };
+  const checkVersion = (row, options, required = true) => {
+    if (options.expectedVersion === undefined && !required) return;
+    const expected = integer(options.expectedVersion, undefined, 1, Number.MAX_SAFE_INTEGER, 'Versão esperada');
+    if (expected === undefined) throw fail('Informe expectedVersion para salvar sem sobrescrever outra edição.', 428, { code: 'VERSION_REQUIRED', currentVersion: row.version });
+    if (expected !== row.version) throw fail(`A planilha mudou em outra sessão (versão ${row.version}). Atualize e revise sua alteração antes de salvar.`, 409, { code: 'VERSION_CONFLICT', currentVersion: row.version });
+  };
+  const saveSnapshot = (row, description) => {
+    db.prepare('INSERT INTO wb_versions(workbook_id,version,saved_at,description,data_json,edits_json,needs_recalculation,editor_mode) VALUES(?,?,?,?,?,?,?,?)').run(row.id, row.version, row.updated_at || row.created_at, description, row.data_json, row.edits_json, row.needs_recalculation, row.editor_mode);
+    db.prepare('DELETE FROM wb_versions WHERE workbook_id=? AND version NOT IN (SELECT version FROM wb_versions WHERE workbook_id=? ORDER BY version DESC LIMIT ?)').run(row.id, row.id, WORKBOOK_LIMITS.versions);
+  };
+  const saveMutation = (row, data, edits, { description, mode = row.editor_mode, invalidateFormulas = true } = {}) => {
+    checkWorkbook(data);
+    data.accessCategory = workbookAccessCategory(data);
+    const next = { ...row, version: row.version + 1, updated_at: new Date().toISOString(), data_json: JSON.stringify(data), edits_json: JSON.stringify(edits), editor_mode: mode, needs_recalculation: row.needs_recalculation || (invalidateFormulas && hasFormulas(data) ? 1 : 0) };
+    const result = db.prepare('UPDATE wb_workbooks SET data_json=?,edits_json=?,version=?,updated_at=?,needs_recalculation=?,editor_mode=? WHERE id=? AND version=?').run(next.data_json, next.edits_json, next.version, next.updated_at, next.needs_recalculation, next.editor_mode, row.id, row.version);
+    if (result.changes !== 1) throw fail('A planilha foi alterada. Atualize antes de salvar.', 409, { code: 'VERSION_CONFLICT' });
+    saveSnapshot(next, description);
+    store.addActivity('workbook', description, `${row.name} · versão ${next.version}.`);
+    return publicWorkbook(next, data);
+  };
+  const readEdits = (row) => {
+    const result = Object.create(null);
+    for (const [name, cells] of Object.entries(JSON.parse(row.edits_json))) result[name] = Object.assign(Object.create(null), cells);
+    return result;
+  };
+  const recordEdit = (edits, sheet, row, column, value) => {
+    if (!Object.hasOwn(edits, sheet.name)) edits[sheet.name] = Object.create(null);
+    edits[sheet.name][`${row}:${column}`] = value;
+  };
+  async function persistNew(data, buffer, name, source) {
+    checkWorkbook(data);
+    data.accessCategory = workbookAccessCategory(data);
+    const id = randomUUID(), originalPath = `${id}${path.extname(name).toLowerCase()}`;
+    const createdAt = new Date().toISOString();
+    await mkdir(workbookDir, { recursive: true });
+    await writeFile(path.join(workbookDir, originalPath), buffer, { flag: 'wx' });
+    try {
+      transaction(() => {
+        const row = { id, name, size: buffer.length, sha256: digest(buffer), created_at: createdAt, updated_at: createdAt, version: 1, original_path: originalPath, data_json: JSON.stringify(data), edits_json: '{}', needs_recalculation: 0, source, editor_mode: source === 'created' ? 'grid' : 'original' };
+        db.prepare('INSERT INTO wb_workbooks(id,name,size,sha256,created_at,updated_at,original_path,data_json,source,editor_mode) VALUES(?,?,?,?,?,?,?,?,?,?)').run(row.id, row.name, row.size, row.sha256, row.created_at, row.updated_at, row.original_path, row.data_json, row.source, row.editor_mode);
+        saveSnapshot(row, source === 'created' ? 'Planilha criada' : 'Arquivo recebido');
+        store.addActivity('workbook', source === 'created' ? 'Planilha criada' : 'Planilha recebida', `${name}: ${data.sheets.length} aba(s).`);
+      });
+    } catch (error) { await unlink(path.join(workbookDir, originalPath)).catch(() => {}); throw error; }
+    return { workbook: publicWorkbook(read(id).row, data), duplicate: false };
+  }
 
   function preview(id, options = {}) {
     const { row, data } = read(id);
+    checkVersion(row, options, false);
     const sheet = getSheet(data, options.sheet);
     const headerRow = integer(options.headerRow, sheet.headerRow, 0, Math.max(0, sheet.grid.length - 1), 'Linha do cabeçalho');
     const target = options.target || 'inventory';
-    const definition = targets[target];
+    const definition = Object.hasOwn(targets, target) && targets[target];
     if (!definition) throw fail('Destino de importação inválido.');
+    const branchId = target === 'inventory' ? (store.validateBranch ? store.validateBranch(options.branchId || 'main') : String(options.branchId || 'main')) : undefined;
     const headers = headersFor(sheet, headerRow);
     const rawMapping = options.mapping || suggestMapping(headers, target);
     if (!rawMapping || typeof rawMapping !== 'object' || Array.isArray(rawMapping)) throw fail('Mapeamento inválido.');
     const mapping = {};
     for (const field of Object.keys(definition.fields)) {
-      if (rawMapping[field] !== undefined && rawMapping[field] !== null && rawMapping[field] !== '' && rawMapping[field] !== -1) mapping[field] = integer(rawMapping[field], undefined, 0, headers.length - 1, `Coluna ${field}`);
+      if (Object.hasOwn(rawMapping, field) && rawMapping[field] !== undefined && rawMapping[field] !== null && rawMapping[field] !== '' && rawMapping[field] !== -1) mapping[field] = integer(rawMapping[field], undefined, 0, headers.length - 1, `Coluna ${field}`);
     }
     const missing = definition.required.filter((field) => mapping[field] === undefined);
     if (missing.length) throw fail(`Mapeie os campos obrigatórios: ${missing.join(', ')}.`, 400, { missingFields: missing });
     const formulaColumns = new Set(Object.values(mapping));
     if (row.needs_recalculation && sheet.formulaCells.some((cell) => cell.row > headerRow && formulaColumns.has(cell.column))) throw fail('Há fórmulas potencialmente desatualizadas nos campos mapeados. Abra a cópia editada no Excel, recalcule, salve e importe esse novo arquivo.');
-    const signature = digest(JSON.stringify({ target, sheet: sheet.name, headerRow, mapping, grid: sheet.grid }));
-    const existingImport = db.prepare('SELECT * FROM wb_imports WHERE signature=?').get(signature);
+    if (sheet.formulaCells.some((cell) => cell.row > headerRow && formulaColumns.has(cell.column) && !cell.cached)) throw fail('Uma fórmula mapeada não possui resultado salvo. Abra o arquivo no Excel, recalcule e envie a versão salva.');
+    // Preserve the original default/main hash for installations with prior imports.
+    const signatureFor = (name) => digest(JSON.stringify({ target, sheet: name, headerRow, mapping, grid: sheet.grid, ...(branchId && branchId !== 'main' ? { branchId } : {}) }));
+    const signature = signatureFor(sheet.name);
+    const originalSignature = signatureFor(sheet.importName || sheet.sourceName || sheet.name);
     const existingItems = store.list(target);
     const match = new Map(existingItems.map((item) => [target === 'inventory' ? item.sku?.trim().toUpperCase() : target === 'customers' ? item.document?.replace(/\D/g, '') : item.id, item]));
     const normalized = [], errors = [], seen = new Set();
@@ -347,47 +497,54 @@ export function createWorkbookService(store, dataDir) {
         if (key && seen.has(key)) throw fail(`Registro duplicado na planilha: ${key}.`);
         if (key) seen.add(key);
         const existing = key ? match.get(key) : undefined;
-        normalized.push({ entity, row: rowNumber, existingId: existing?.id, action: existingImport ? 'skip' : existing ? 'update' : 'create' });
+        const currentQuantity = target === 'inventory' && existing ? (store.branchStock ? store.branchStock(existing.id, branchId) : existing.quantity) : undefined;
+        if (target === 'inventory' && existing && store.inventoryAvailability && entity.quantity < store.inventoryAvailability(existing.id, undefined, branchId).reservedQuantity) throw fail('A quantidade está abaixo do saldo reservado na filial.');
+        normalized.push({ entity, row: rowNumber, existingId: existing?.id, existingUpdatedAt: existing?.updatedAt, currentQuantity });
       } catch (error) { errors.push({ row: rowNumber, message: error.message }); }
     });
+    // An unchanged set of mapped values stays idempotent after a sheet rename,
+    // header edit or blank row insertion. Source filenames do not identify data.
+    const contentSignature = digest(JSON.stringify({ target, branchId, rows: normalized.map(({ entity }) => Object.fromEntries(Object.entries(entity).filter(([key]) => key !== 'source'))) }));
+    const existingImport = db.prepare('SELECT * FROM wb_imports WHERE signature=? OR signature=? OR content_signature=? LIMIT 1').get(signature, originalSignature, contentSignature);
     const warnings = [];
-    if (target === 'inventory' && normalized.some((item) => item.existingId)) warnings.push('Os SKUs existentes serão atualizados. A quantidade da planilha substituirá o saldo atual; não será somada.');
+    if (target === 'inventory' && normalized.some((item) => item.existingId)) warnings.push('Os SKUs existentes serão atualizados na filial selecionada. A quantidade da planilha substituirá o saldo dessa filial; não será somada. As outras filiais serão preservadas.');
     if (target === 'customers' && normalized.some((item) => !item.entity.document)) warnings.push('Clientes sem CPF/CNPJ serão criados como novos registros.');
     if (sheet.formulaCells.length) warnings.push('Os resultados de fórmulas são os valores salvos no arquivo original.');
-    if (existingImport) warnings.push('Este conteúdo e mapeamento já foram importados. Uma nova confirmação não alterará os registros.');
+    if (existingImport) warnings.push('Este conteúdo já foi importado. Uma nova confirmação não alterará os registros.');
+    const previewToken = digest(JSON.stringify({ version: row.version, signature, contentSignature, existingImport: Boolean(existingImport), existing: normalized.map((item) => [item.existingId || null, item.existingUpdatedAt || null, item.currentQuantity ?? null]) }));
     return {
-      workbook: publicWorkbook(row, data), target, sheet: sheet.name, headerRow, headers, mapping,
-      rows: normalized.slice(0, 200).map((item) => ({ ...item.entity, _row: item.row, _action: item.action })),
+      workbook: publicWorkbook(row, data), target, ...(branchId ? { branchId } : {}), sheet: sheet.name, headerRow, headers, mapping, previewToken,
+      rows: normalized.slice(0, 200).map((item) => ({ ...item.entity, _row: item.row, _action: existingImport ? 'skip' : item.existingId ? 'update' : 'create', ...(item.currentQuantity !== undefined ? { _currentQuantity: item.currentQuantity } : {}) })),
       validCount: normalized.length, invalidCount: errors.length, emptyRows, errors: errors.slice(0, 200), warnings,
       previewTruncated: normalized.length > 200, errorsTruncated: errors.length > 200, alreadyImported: Boolean(existingImport),
-      _normalized: normalized, _signature: signature, _existingImport: existingImport
+      _normalized: normalized, _signature: signature, _contentSignature: contentSignature, _existingImport: existingImport
     };
   }
-
   const publicPreview = (value) => {
-    const { _normalized, _signature, _existingImport, ...result } = value;
+    const { _normalized, _signature, _contentSignature, _existingImport, ...result } = value;
     return result;
   };
 
   return {
     list() { return db.prepare('SELECT * FROM wb_workbooks ORDER BY created_at DESC').all().map((row) => publicWorkbook(row)); },
     state() { return { workbooks: db.prepare('SELECT * FROM wb_workbooks ORDER BY created_at DESC').all().map((row) => publicWorkbook(row)) }; },
-    async upload(buffer, originalName) {
-      const name = path.basename(originalName.replace(/\\/g, '/')).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 180) || 'planilha.xlsx';
+    async upload(buffer, originalName, { allowedAccessCategory } = {}) {
+      const name = path.basename(String(originalName || '').replace(/\\/g, '/')).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 180) || 'planilha.xlsx';
       const data = await decodeWorkbook(buffer, name);
-      const sha256 = digest(buffer);
-      const existing = db.prepare('SELECT * FROM wb_workbooks WHERE sha256=? AND version=1 LIMIT 1').get(sha256);
+      if (allowedAccessCategory === 'general' && workbookAccessCategory(data) === 'financial') throw fail('Seu perfil não permite carregar planilhas financeiras.', 403);
+      const existing = db.prepare('SELECT * FROM wb_workbooks WHERE sha256=? AND version=1 LIMIT 1').get(digest(buffer));
+      if (allowedAccessCategory === 'general' && existing && (publicWorkbook(existing).accessCategory === 'financial' || db.prepare("SELECT 1 FROM wb_imports WHERE workbook_id=? AND target='records' LIMIT 1").get(existing.id))) throw fail('Seu perfil não permite acessar esta planilha financeira.', 403);
       if (existing) return { workbook: publicWorkbook(existing), duplicate: true };
-      const id = randomUUID(), originalPath = `${id}${path.extname(name).toLowerCase()}`;
-      await mkdir(workbookDir, { recursive: true });
-      await writeFile(path.join(workbookDir, originalPath), buffer, { flag: 'wx' });
-      try {
-        transaction(() => {
-          db.prepare('INSERT INTO wb_workbooks(id,name,size,sha256,created_at,original_path,data_json) VALUES(?,?,?,?,?,?,?)').run(id, name, buffer.length, sha256, new Date().toISOString(), originalPath, JSON.stringify(data));
-          store.addActivity('workbook', 'Planilha recebida', `${name}: ${data.sheets.length} aba(s).`);
-        });
-      } catch (error) { await unlink(path.join(workbookDir, originalPath)).catch(() => {}); throw error; }
-      return { workbook: publicWorkbook(read(id).row, data), duplicate: false };
+      for (const sheet of data.sheets) { sheet.sourceName = sheet.name; sheet.columnCount = columnCount(sheet); }
+      return persistNew(data, buffer, name, 'upload');
+    },
+    async create(options = {}) {
+      if (typeof options.name !== 'string' || !options.name.trim() || options.name.trim().length > 150 || /[\\/\u0000-\u001f\u007f]/.test(options.name)) throw fail('Informe um nome de planilha de até 150 caracteres, sem barras.');
+      const name = `${options.name.trim().replace(/\.(xlsx|csv)$/i, '')}.xlsx`;
+      const sheet = makeSheet({ ...options, name: undefined });
+      const data = { sheets: [sheet] };
+      const book = await gridWorkbook(data);
+      return persistNew(data, Buffer.from(await book.xlsx.writeBuffer()), name, 'created');
     },
     get(id, options = {}) {
       const { row, data } = read(id);
@@ -402,73 +559,172 @@ export function createWorkbookService(store, dataDir) {
         workbook: publicWorkbook(row, data),
         sheet: { name: sheet.name, headers, rows, rowCount, columnCount: headers.length, headerRow, offset, limit,
           formulaCells: sheet.formulaCells.filter((cell) => cell.row > headerRow).map((cell) => ({ ...cell, row: cell.row - headerRow - 1, readOnly: true })),
+          formulaHeaders: sheet.formulaCells.filter((cell) => cell.row === headerRow).map((cell) => cell.column),
           suggestedMapping: Object.fromEntries(Object.keys(targets).map((target) => [target, suggestMapping(headers, target)]))
         }
       };
     },
+    versions(id) {
+      const { row } = read(id);
+      return { currentVersion: row.version, historyLimit: WORKBOOK_LIMITS.versions, versions: db.prepare('SELECT version,saved_at AS savedAt,description,needs_recalculation AS needsRecalculation FROM wb_versions WHERE workbook_id=? ORDER BY version DESC').all(id).map((entry) => ({ ...entry, needsRecalculation: Boolean(entry.needsRecalculation) })) };
+    },
     preview(id, options) { return publicPreview(preview(id, options)); },
-    import(id, options) {
+    import(id, options = {}) {
       return transaction(() => {
         const checked = preview(id, options);
         if (checked.invalidCount) throw fail(`A importação tem ${checked.invalidCount} linha(s) inválida(s). Nenhum registro foi alterado.`, 422, { errors: checked.errors, invalidCount: checked.invalidCount, validCount: checked.validCount });
         if (!checked.validCount) throw fail('Não há registros válidos para importar.');
         if (checked._existingImport) return { imported: 0, updated: 0, skipped: checked.validCount, errors: [], alreadyImported: true };
+        if (options.previewToken && options.previewToken !== checked.previewToken) throw fail('A planilha ou os registros mudaram desde a prévia. Valide novamente antes de importar.', 409, { code: 'PREVIEW_CHANGED' });
         let imported = 0, updated = 0;
         for (const item of checked._normalized) {
-          const existing = item.existingId ? store.get(checked.target, item.existingId) : null;
-          store.save(checked.target, { ...(existing || {}), ...item.entity, source: `Planilha: ${checked.workbook.name}` }, item.existingId);
+          store.save(checked.target, { ...item.entity, source: `Planilha: ${checked.workbook.name}`, ...(checked.target === 'inventory' ? { branchId: checked.branchId } : {}) }, item.existingId);
           if (item.existingId) updated++; else imported++;
         }
         const result = { imported, updated, skipped: 0, errors: [], alreadyImported: false };
-        db.prepare('INSERT INTO wb_imports(signature,workbook_id,target,sheet,created_at,result_json) VALUES(?,?,?,?,?,?)').run(checked._signature, id, checked.target, checked.sheet, new Date().toISOString(), JSON.stringify(result));
-        store.addActivity('import', 'Importação concluída', `${checked.workbook.name}: ${imported} criado(s), ${updated} atualizado(s) em ${checked.target}.`);
+        db.prepare('INSERT INTO wb_imports(signature,content_signature,workbook_id,target,sheet,created_at,result_json) VALUES(?,?,?,?,?,?,?)').run(checked._signature, checked._contentSignature, id, checked.target, checked.sheet, new Date().toISOString(), JSON.stringify(result));
+        store.addActivity('import', 'Importação concluída', `${checked.workbook.name}: ${imported} criado(s), ${updated} atualizado(s) em ${checked.target}${checked.branchId ? ` · filial ${checked.branchId}` : ''}.`);
         return result;
       });
     },
-    patchCell(id, options) {
+    patchCell(id, options = {}) {
       return transaction(() => {
         const { row, data } = read(id);
+        checkVersion(row, options);
         const sheet = getSheet(data, options.sheet);
         const headerRow = integer(options.headerRow, sheet.headerRow, 0, Math.max(0, sheet.grid.length - 1), 'Linha do cabeçalho');
         const dataRow = integer(options.row, undefined, 0, Math.max(0, sheet.grid.length - headerRow - 2), 'Linha');
-        const column = integer(options.column, undefined, 0, headersFor(sheet, headerRow).length - 1, 'Coluna');
+        const column = integer(options.column, undefined, 0, columnCount(sheet) - 1, 'Coluna');
         if (dataRow === undefined || column === undefined) throw fail('Informe linha e coluna.');
         const gridRow = headerRow + dataRow + 1;
         if (!sheet.grid[gridRow]) throw fail('Linha não encontrada.');
         if (sheet.formulaCells.some((cell) => cell.row === gridRow && cell.column === column)) throw fail('Células com fórmulas são somente leitura. Edite no Excel e importe o arquivo salvo.', 409);
-        const value = options.value;
-        if (!(value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)))) throw fail('O valor deve ser texto, número, booleano ou vazio.');
-        if (typeof value === 'string' && value.length > 32767) throw fail('O texto excede o limite de uma célula do Excel.');
+        const value = validateCellValue(options.value);
+        if ((sheet.grid[gridRow][column] ?? null) === value) return { workbook: publicWorkbook(row, data), sheet: sheet.name, row: dataRow, column, value, unchanged: true };
         sheet.grid[gridRow][column] = value;
-        const edits = Object.assign(Object.create(null), JSON.parse(row.edits_json));
-        edits[sheet.name] ||= {};
-        edits[sheet.name][`${gridRow}:${column}`] = value;
-        const needsRecalculation = data.sheets.some((entry) => entry.formulaCells.length) ? 1 : 0;
-        db.prepare('UPDATE wb_workbooks SET data_json=?,edits_json=?,version=version+1,needs_recalculation=? WHERE id=?').run(JSON.stringify(data), JSON.stringify(edits), needsRecalculation, id);
-        store.addActivity('workbook', 'Célula atualizada', `${row.name} · ${sheet.name} · linha ${gridRow + 1}, coluna ${column + 1}.`);
-        return { workbook: publicWorkbook({ ...row, version: row.version + 1, needs_recalculation: needsRecalculation }, data), row: dataRow, column, value };
+        const edits = readEdits(row);
+        recordEdit(edits, sheet, gridRow, column, value);
+        return { workbook: saveMutation(row, data, edits, { description: 'Célula atualizada' }), sheet: sheet.name, row: dataRow, column, value };
       });
     },
-    async download(id, current = false) {
-      const { row, data } = read(id);
+    structure(id, options = {}) {
+      return transaction(() => {
+        const { row, data } = read(id);
+        checkVersion(row, options);
+        const action = options.action;
+        const allowed = ['insertRows', 'deleteRows', 'insertColumns', 'deleteColumns', 'addSheet', 'renameSheet', 'deleteSheet', 'renameHeader', 'setHeaderRow'];
+        if (!allowed.includes(action)) throw fail('Operação de planilha inválida.');
+        if (hasFormulas(data) && ['insertRows', 'deleteRows', 'insertColumns', 'deleteColumns', 'renameSheet', 'deleteSheet'].includes(action)) throw fail('Esta pasta contém fórmulas. Faça alterações de linhas, colunas e nomes de abas no Excel para preservar as referências. Valores comuns e novas abas podem ser editados aqui.', 409, { code: 'FORMULA_STRUCTURE_LOCKED' });
+        const edits = readEdits(row);
+        let sheet = action === 'addSheet' ? null : getSheet(data, options.sheet);
+        let mode = row.editor_mode, description = '', focusRow, focusColumn;
+        if (sheet) {
+          if (!sheet.grid.length) sheet.grid = [[]];
+          sheet.columnCount = columnCount(sheet);
+        }
+        if (action === 'addSheet') {
+          if (data.sheets.length >= WORKBOOK_LIMITS.sheets) throw fail('O limite é 30 abas por arquivo.');
+          sheet = makeSheet({ ...options, sheetName: options.name }, data.sheets);
+          data.sheets.push(sheet);
+          description = `Aba “${sheet.name}” criada`;
+        } else if (action === 'renameSheet') {
+          const name = sheetName(options.name, data.sheets, sheet.name);
+          if (name === sheet.name) return { workbook: publicWorkbook(row, data), sheet: sheet.name, unchanged: true };
+          sheet.importName ||= sheet.name;
+          sheet.sourceName ??= sheet.name;
+          const oldName = sheet.name;
+          sheet.name = name;
+          if (Object.hasOwn(edits, oldName)) { edits[name] = edits[oldName]; delete edits[oldName]; }
+          mode = 'grid'; description = `Aba renomeada para “${name}”`;
+        } else if (action === 'deleteSheet') {
+          if (data.sheets.length <= 1) throw fail('Mantenha pelo menos uma aba na planilha.');
+          const removed = sheet.name;
+          data.sheets = data.sheets.filter((entry) => entry !== sheet);
+          delete edits[removed]; sheet = data.sheets[0];
+          mode = 'grid'; description = `Aba “${removed}” removida`;
+        } else if (action === 'setHeaderRow') {
+          const index = integer(options.headerRow, undefined, 0, sheet.grid.length - 1, 'Linha do cabeçalho');
+          if (index === undefined) throw fail('Informe a linha do cabeçalho.');
+          if (index === sheet.headerRow) return { workbook: publicWorkbook(row, data), sheet: sheet.name, unchanged: true };
+          sheet.headerRow = index;
+          description = 'Linha de cabeçalho definida';
+        } else if (action === 'renameHeader') {
+          const index = integer(options.index, undefined, 0, columnCount(sheet) - 1, 'Coluna');
+          if (index === undefined || typeof options.name !== 'string' || !options.name.trim() || options.name.length > 250) throw fail('Informe a coluna e um cabeçalho de até 250 caracteres.');
+          if (sheet.formulaCells.some((cell) => cell.row === sheet.headerRow && cell.column === index)) throw fail('Esse cabeçalho contém uma fórmula e é somente leitura.', 409);
+          sheet.grid[sheet.headerRow][index] = options.name.trim();
+          recordEdit(edits, sheet, sheet.headerRow, index, options.name.trim());
+          focusColumn = index; description = 'Cabeçalho atualizado';
+        } else if (action === 'insertRows' || action === 'deleteRows') {
+          const count = integer(options.count, 1, 1, WORKBOOK_LIMITS.rows, 'Quantidade de linhas');
+          const rows = Math.max(0, sheet.grid.length - sheet.headerRow - 1);
+          const index = integer(options.index, action === 'insertRows' ? rows : undefined, 0, action === 'insertRows' ? rows : rows - 1, 'Linha');
+          if (index === undefined) throw fail('Selecione a linha.');
+          if (action === 'insertRows') {
+            if (sheet.grid.length + count > WORKBOOK_LIMITS.rows + 1) throw fail('O limite é 20.000 linhas e um cabeçalho por aba.');
+            sheet.grid.splice(sheet.headerRow + 1 + index, 0, ...Array.from({ length: count }, () => Array(columnCount(sheet)).fill(null)));
+            focusRow = index; description = count === 1 ? 'Linha adicionada' : `${count} linhas adicionadas`;
+          } else {
+            if (index + count > rows) throw fail('O intervalo excede as linhas da aba.');
+            sheet.grid.splice(sheet.headerRow + 1 + index, count);
+            focusRow = Math.max(0, Math.min(index, rows - count - 1)); description = count === 1 ? 'Linha removida' : `${count} linhas removidas`;
+          }
+          mode = 'grid';
+        } else {
+          const columns = columnCount(sheet);
+          const count = integer(options.count, Array.isArray(options.headers) ? options.headers.length : 1, 1, WORKBOOK_LIMITS.columns, 'Quantidade de colunas');
+          const index = integer(options.index, action === 'insertColumns' ? columns : undefined, 0, action === 'insertColumns' ? columns : columns - 1, 'Coluna');
+          if (index === undefined) throw fail('Selecione a coluna.');
+          if (action === 'insertColumns') {
+            if (columns + count > WORKBOOK_LIMITS.columns) throw fail('O limite é 100 colunas por aba.');
+            if (options.headers !== undefined && (!Array.isArray(options.headers) || options.headers.length !== count || options.headers.some((header) => typeof header !== 'string' || header.length > 250))) throw fail('Informe um cabeçalho de até 250 caracteres por coluna.');
+            const headers = Array.from({ length: count }, (_, i) => options.headers?.[i]?.trim() || `Coluna ${index + i + 1}`);
+            sheet.grid = sheet.grid.map((values, r) => {
+              const cells = Array.from({ length: columns }, (_, c) => values[c] ?? null);
+              cells.splice(index, 0, ...(r === sheet.headerRow ? headers : Array(count).fill(null)));
+              return cells;
+            });
+            sheet.columnCount = columns + count; description = count === 1 ? 'Coluna adicionada' : `${count} colunas adicionadas`;
+          } else {
+            if (index + count > columns || columns - count < 1) throw fail('Mantenha pelo menos uma coluna na aba.');
+            sheet.grid = sheet.grid.map((values) => { const cells = Array.from({ length: columns }, (_, c) => values[c] ?? null); cells.splice(index, count); return cells; });
+            sheet.columnCount = columns - count; description = count === 1 ? 'Coluna removida' : `${count} colunas removidas`;
+          }
+          focusColumn = Math.min(index, sheet.columnCount - 1); mode = 'grid';
+        }
+        const workbook = saveMutation(row, data, edits, { description, mode, invalidateFormulas: !['setHeaderRow', 'addSheet'].includes(action) });
+        return { workbook, sheet: sheet.name, ...(focusRow !== undefined ? { focusRow } : {}), ...(focusColumn !== undefined ? { focusColumn } : {}) };
+      });
+    },
+    async download(id, version = false) {
+      let { row, data } = read(id);
       const original = await readFile(path.join(workbookDir, row.original_path));
-      if (!current) return { buffer: original, name: row.name, type: row.original_path.endsWith('.csv') ? 'text/csv; charset=utf-8' : XLSX_MIME };
-      const book = new ExcelJS.Workbook();
-      if (row.original_path.endsWith('.xlsx')) {
+      if (!version || version === 'original') return { buffer: original, name: row.name, type: row.original_path.endsWith('.csv') ? 'text/csv; charset=utf-8' : XLSX_MIME };
+      if (version !== true && version !== 'current') {
+        const number = integer(version, undefined, 1, Number.MAX_SAFE_INTEGER, 'Versão');
+        const snapshot = db.prepare('SELECT * FROM wb_versions WHERE workbook_id=? AND version=?').get(id, number);
+        if (!snapshot) throw fail('Essa versão não está mais no histórico. O arquivo original continua disponível.', 404);
+        row = { ...row, ...snapshot, id: row.id }; data = JSON.parse(snapshot.data_json);
+      }
+      let book;
+      if (row.editor_mode !== 'grid' && row.original_path.endsWith('.xlsx')) {
+        book = new ExcelJS.Workbook();
         await book.xlsx.load(original);
-        const edits = JSON.parse(row.edits_json);
-        for (const [sheetName, values] of Object.entries(edits)) {
-          const worksheet = book.getWorksheet(sheetName);
-          for (const [coordinate, value] of Object.entries(values)) {
+        for (const sheet of data.sheets) {
+          let worksheet = book.getWorksheet(sheet.sourceName || sheet.name);
+          if (!worksheet) {
+            worksheet = book.addWorksheet(sheet.name, { views: [{ state: 'frozen', ySplit: sheet.headerRow + 1 }] });
+            worksheet.addRows(sheet.grid);
+          }
+          const edits = JSON.parse(row.edits_json);
+          if (Object.hasOwn(edits, sheet.name)) for (const [coordinate, value] of Object.entries(edits[sheet.name])) {
             const [r, c] = coordinate.split(':').map(Number);
             worksheet.getCell(r + 1, c + 1).value = value;
           }
         }
-      } else {
-        for (const sheet of data.sheets) book.addWorksheet(sheet.name).addRows(sheet.grid);
-      }
-      book.calcProperties.fullCalcOnLoad = true;
-      return { buffer: Buffer.from(await book.xlsx.writeBuffer()), name: `${path.parse(row.name).name}-editado.xlsx`, type: XLSX_MIME };
+        book.calcProperties.fullCalcOnLoad = true;
+      } else book = await gridWorkbook(data);
+      return { buffer: Buffer.from(await book.xlsx.writeBuffer()), name: `${path.parse(row.name).name}-v${row.version}.xlsx`, type: XLSX_MIME };
     }
   };
 }
@@ -482,7 +738,7 @@ const exportFields = {
 };
 
 async function buildExport(store, collection, template = false) {
-  const fields = exportFields[collection];
+  const fields = Object.hasOwn(exportFields, collection) && exportFields[collection];
   if (!fields) throw fail('Coleção não disponível para exportação.');
   const book = new ExcelJS.Workbook();
   book.creator = 'Central da Oficina';
@@ -517,7 +773,7 @@ async function buildExport(store, collection, template = false) {
 function respondError(res, error, fileLimitMb = 20) {
   const status = error.code === 'LIMIT_FILE_SIZE' ? 413 : error.status || (error instanceof multer.MulterError ? 400 : 500);
   const message = error.code === 'LIMIT_FILE_SIZE' ? `O limite por arquivo é ${fileLimitMb} MB.` : status < 500 ? error.message : 'Não foi possível processar a planilha.';
-  return res.status(status).json({ error: message, ...(error.errors ? { errors: error.errors } : {}), ...(error.invalidCount !== undefined ? { invalidCount: error.invalidCount, validCount: error.validCount } : {}), ...(error.missingFields ? { missingFields: error.missingFields } : {}) });
+  return res.status(status).json({ error: message, ...(error.errors ? { errors: error.errors } : {}), ...(error.invalidCount !== undefined ? { invalidCount: error.invalidCount, validCount: error.validCount } : {}), ...(error.missingFields ? { missingFields: error.missingFields } : {}), ...(error.code && !error.code.startsWith('LIMIT_') ? { code: error.code } : {}), ...(error.currentVersion !== undefined ? { currentVersion: error.currentVersion } : {}) });
 }
 
 export function registerWorkbookRoutes(app, store, dataDir, { cloud = false } = {}) {
@@ -528,19 +784,22 @@ export function registerWorkbookRoutes(app, store, dataDir, { cloud = false } = 
   app.get('/api/workbooks', route((req, res) => res.json({ workbooks: service.list() })));
   app.get('/api/workbooks/templates/inventory', route(async (req, res) => res.type(XLSX_MIME).attachment('modelo-estoque.xlsx').send(await buildExport(store, 'inventory', true))));
   app.get('/api/workbooks/export/:collection', route(async (req, res) => res.type(XLSX_MIME).attachment(`${req.params.collection}.xlsx`).send(await buildExport(store, req.params.collection))));
+  app.post('/api/workbooks/create', route(async (req, res) => res.status(201).json(await service.create(req.body || {}))));
   app.post('/api/workbooks', (req, res) => {
     upload(req, res, async (error) => {
       if (error) return respondError(res, error, fileLimitMb);
       if (!req.file) return res.status(400).json({ error: 'Selecione um arquivo XLSX ou CSV.' });
-      try { res.status(201).json(await service.upload(req.file.buffer, req.file.originalname)); } catch (failure) { respondError(res, failure, fileLimitMb); }
+      try { res.status(201).json(await service.upload(req.file.buffer, req.file.originalname, { allowedAccessCategory: req.oficinaIdentity?.role === 'operator' ? 'general' : undefined })); } catch (failure) { respondError(res, failure, fileLimitMb); }
     });
   });
   app.get('/api/workbooks/:id/download', route(async (req, res) => {
-    const file = await service.download(req.params.id, req.query.version === 'current');
+    const file = await service.download(req.params.id, req.query.version || false);
     res.type(file.type).attachment(file.name).send(file.buffer);
   }));
   app.get('/api/workbooks/:id', route((req, res) => res.json(service.get(req.params.id, req.query))));
+  app.get('/api/workbooks/:id/versions', route((req, res) => res.json(service.versions(req.params.id))));
   app.patch('/api/workbooks/:id/cell', route((req, res) => res.json(service.patchCell(req.params.id, req.body || {}))));
+  app.post('/api/workbooks/:id/structure', route((req, res) => res.json(service.structure(req.params.id, req.body || {}))));
   app.post('/api/workbooks/:id/preview', route((req, res) => res.json(service.preview(req.params.id, req.body || {}))));
   app.post('/api/workbooks/:id/import', route((req, res) => res.json(service.import(req.params.id, req.body || {}))));
   return service;

@@ -26,11 +26,14 @@ const temp = async (t) => { const directory = await mkdtemp(join(tmpdir(), 'ofic
 
 class MemoryPool {
   row = undefined;
+  backups = [];
   commits = 0;
   failCommit = false;
   failures = 0;
   queue = Promise.resolve();
-  async query(sql) {
+  async query(sql, values = []) {
+    if (sql.startsWith("SELECT id::text")) return { rows: this.backups.filter(b => b.workspaceId === values[0]).map(({snapshot,workspaceId,...row})=>row) };
+    if (sql.startsWith("SELECT snapshot, to_char")) return { rows: this.backups.filter(b => b.workspaceId === values[0] && b.id === values[1]) };
     if (sql.startsWith('CREATE TABLE')) return { rows: [] };
     if (sql.startsWith('INSERT INTO oficina_login_attempts')) return { rows: [{ failures: ++this.failures }] };
     if (sql.startsWith('DELETE FROM oficina_login_attempts')) { this.failures = 0; return { rows: [] }; }
@@ -42,6 +45,7 @@ class MemoryPool {
     this.queue = new Promise((resolve) => { unlock = resolve; });
     await previous;
     let pending = this.row ? structuredClone(this.row) : undefined;
+    let pendingBackups = this.backups.map(row => ({...row,snapshot:Buffer.from(row.snapshot)}));
     let schemaTransaction = false;
     if (pending?.snapshot) pending.snapshot = Buffer.from(pending.snapshot);
     return {
@@ -49,6 +53,12 @@ class MemoryPool {
         if (sql === 'BEGIN' || sql.startsWith('SET LOCAL') || sql === 'ROLLBACK') return { rows: [] };
         if (sql.startsWith('SELECT pg_advisory_xact_lock')) return { rows: [] };
         if (sql.startsWith('CREATE TABLE')) { schemaTransaction = true; return { rows: [] }; }
+        if (sql.startsWith('INSERT INTO oficina_workspace_backups')) {
+          const date = new Intl.DateTimeFormat('en-CA', {timeZone:'America/Sao_Paulo'}).format(new Date());
+          if (!pendingBackups.some(b=>b.workspaceId===values[0]&&b.date===date)) pendingBackups.push({id:String(pendingBackups.length+1),workspaceId:values[0],date,snapshot:Buffer.from(values[1]),checksum:values[2],bytes:values[3],revision:values[4],createdAt:new Date().toISOString()});
+          return {rows:[]};
+        }
+        if (sql.startsWith('DELETE FROM oficina_workspace_backups')) return {rows:[]};
         if (sql.startsWith('INSERT INTO oficina_workspaces')) { pending ||= { snapshot: null, checksum: null, revision: 0 }; return { rows: [] }; }
         if (sql.startsWith('SELECT snapshot')) return { rows: [pending] };
         if (sql.startsWith('UPDATE oficina_workspaces')) { pending = { snapshot: Buffer.from(values[1]), checksum: values[2], bytes: values[3], revision: pending.revision + 1 }; return { rows: [] }; }
@@ -56,7 +66,7 @@ class MemoryPool {
           if (schemaTransaction) return { rows: [] };
           if (this.failCommit) { const error = new Error('Injected commit failure'); error.code = 'TEST_COMMIT_FAILURE'; throw error; }
           await new Promise((resolve) => setTimeout(resolve, 10));
-          this.row = pending; this.commits++; return { rows: [] };
+          this.row = pending; this.backups = pendingBackups; this.commits++; return { rows: [] };
         }
         throw new Error(`Unexpected client query: ${sql}`);
       },
@@ -102,7 +112,7 @@ test('workspace snapshot preserves actual SQLite and attachments; rejects traver
   await assert.rejects(unpackWorkspace(gzipSync(JSON.stringify(broken)), rejected), /integridade/);
 });
 
-test('workspace mutations survive a fresh instance, serialize concurrent operations, and roll back on errors', async () => {
+test('workspace mutations survive a fresh instance, serialize concurrent operations, and roll back on errors', async (t) => {
   const pool = new MemoryPool();
   const update = (commit = true) => withCloudWorkspace(pool, 'shop', async (directory) => {
     const store = createStore(directory);
@@ -119,6 +129,12 @@ test('workspace mutations survive a fresh instance, serialize concurrent operati
   await assert.rejects(update(), /commit failure/);
   pool.failCommit = false;
   assert.equal((await update()).value, 5);
+  assert.equal(pool.backups.length, 1, 'one pre-change snapshot is preserved per calendar day');
+  const recoveredDir = await temp(t);
+  await unpackWorkspace(pool.backups[0].snapshot, recoveredDir);
+  const recovered = createStore(recoveredDir);
+  assert.equal(recovered.getSetting('counter'), 1, 'backup holds the earlier version, independent of later commits');
+  recovered.close();
 });
 
 function minimalApp({ dataDir }) {
@@ -241,6 +257,38 @@ test('full application keeps intake, stock and PDF across fresh cloud app instan
   assert.equal(complete.orders[0].status, 'completed');
 });
 
+test('named cloud sessions, revocation, integration tokens and daily backup pass the real HTTP boundary', async (t) => {
+  const pool = new MemoryPool(), env = { ...environment };
+  const app = express(); app.use(createCloudHandler(createApp, { env, pool }));
+  const server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  env.OFICINA_PUBLIC_ORIGIN = `https://127.0.0.1:${server.address().port}`;
+  const base = { Origin: env.OFICINA_PUBLIC_ORIGIN, 'Content-Type': 'application/json' };
+  const call = (path, body, headers = {}) => fetch(url + path, { method: body ? 'POST' : 'GET', headers: { ...base, ...headers }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  let response = await call('/api/auth/login', { password: env.OFICINA_APP_PASSWORD });
+  const master = { Cookie: response.headers.get('set-cookie').split(';')[0] };
+  response = await call('/api/platform/users', { name: 'Consulta protegida', email: 'consulta@example.invalid', password: 'teste-individual-123', role: 'viewer', active: true }, master);
+  assert.equal(response.status, 201); const member = await response.json();
+  response = await call('/api/auth/login', { email: member.email, password: 'teste-individual-123' });
+  assert.equal(response.status, 200); assert.match(response.headers.get('set-cookie'), /^__Host-oficina_user=/);
+  const named = { Cookie: response.headers.get('set-cookie').split(';')[0] };
+  response = await call('/api/auth/session', null, named); assert.equal((await response.json()).user.role, 'viewer');
+  response = await call('/api/state', null, named); assert.equal(response.status, 200); assert.equal((await response.json()).access.user.email, member.email);
+  response = await call('/api/customers', { name: 'Não deve ser gravado' }, named); assert.equal(response.status, 403);
+  response = await fetch(url + '/api/platform/users/' + member.id, { method: 'PATCH', headers: { ...base, ...master }, body: JSON.stringify({ active: false }) }); assert.equal(response.status, 200);
+  response = await call('/api/state', null, named); assert.equal(response.status, 401);
+  response = await call('/api/platform/tokens', { name: 'API de teste', scopes: ['read'] }, master); assert.equal(response.status, 201); const credential = await response.json();
+  const bearer = { Authorization: `Bearer ${credential.token}` };
+  response = await call('/api/v1/catalog', null, bearer); assert.equal(response.status, 200);
+  response = await call('/api/v1/customers', { name: 'Sem permissão' }, bearer); assert.equal(response.status, 403);
+  response = await call(`/api/platform/tokens/${credential.id}/revoke`, {}, master); assert.equal(response.status, 200);
+  response = await call('/api/v1/catalog', null, bearer); assert.equal(response.status, 401);
+  response = await call('/api/maintenance/backups', null, master); const history = await response.json(); assert.equal(history.automatic, true); assert.equal(history.backups.length, 1);
+  response = await call(`/api/maintenance/backups/${history.backups[0].id}/download`, null, master); assert.equal(response.status, 200);
+  const snapshot = Buffer.from(await response.arrayBuffer()); assert.equal(JSON.parse(gunzipSync(snapshot)).version, 1);
+});
+
 test('real PostgreSQL serializes fresh-workspace operations and preserves rollback', { skip: !process.env.OFICINA_TEST_DATABASE_URL }, async () => {
   const { Pool } = await import('pg');
   const pool = new Pool({ connectionString: process.env.OFICINA_TEST_DATABASE_URL, max: 5 });
@@ -260,6 +308,7 @@ test('real PostgreSQL serializes fresh-workspace operations and preserves rollba
     assert.ok(Number(check.rows[0].revision) >= 5);
     assert.ok(Number(check.rows[0].bytes) > 0);
   } finally {
+    await pool.query('DELETE FROM oficina_workspace_backups WHERE workspace_id=$1', [workspace]);
     await pool.query('DELETE FROM oficina_workspaces WHERE id=$1', [workspace]);
     await pool.end();
   }

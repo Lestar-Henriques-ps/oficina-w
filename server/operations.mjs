@@ -185,7 +185,7 @@ export function findSupplierOptions(store, raw = {}) {
   return { query, options, totalCandidates: unique.length, source: 'registered_offers', ranking: config.supplierRanking, warnings };
 }
 
-function stockForItems(store, items, vehicle, orderId) {
+function stockForItems(store, items, vehicle, orderId, branchId = 'main') {
   const groups = new Map();
   for (const item of items.filter((line) => line.kind === 'part')) {
     const key = item.inventoryId || normalize(item.sku || item.description);
@@ -195,7 +195,7 @@ function stockForItems(store, items, vehicle, orderId) {
     groups.set(key, group);
   }
   return [...groups.values()].map((item) => {
-    const available = item.inventoryId ? store.inventoryAvailability(item.inventoryId, orderId) : { quantity: 0, reservedQuantity: 0, availableQuantity: 0 };
+    const available = item.inventoryId ? store.inventoryAvailability(item.inventoryId, orderId, branchId) : { quantity: 0, reservedQuantity: 0, availableQuantity: 0 };
     const shortage = Math.max(0, Number((item.required - available.availableQuantity).toFixed(6)));
     return { ...item, ...available, shortage, status: shortage ? 'shortage' : 'available', supplierOptions: shortage ? findSupplierOptions(store, { inventoryId: item.inventoryId, productName: item.description, quantity: shortage, vehicle }) : null };
   });
@@ -203,6 +203,7 @@ function stockForItems(store, items, vehicle, orderId) {
 
 export function previewIntake(store, payload) {
   if (!isObject(payload)) fail('Atendimento inválido.');
+  const branchId = store.validateBranch(payload.branchId);
   const customer = resolveCustomer(store, payload.customer || (payload.customerId ? { id: payload.customerId } : null));
   const vehicle = resolveVehicle(store, payload.vehicle || (payload.vehicleId ? { id: payload.vehicleId } : null), customer);
   const mechanic = resolveMechanic(store, payload.mechanic || (payload.mechanicId ? { id: payload.mechanicId } : null));
@@ -213,13 +214,13 @@ export function previewIntake(store, payload) {
   const total = money(subtotal - discount);
   const notes = text(payload.notes, 'Observações', { max: 5000 });
   const summary = calculateOrderSummary(store, { mechanic, items, subtotal, discount, total });
-  const stock = stockForItems(store, items, vehicle ? [vehicle.make, vehicle.model, vehicle.plate].filter(Boolean).join(' ') : '');
+  const stock = stockForItems(store, items, vehicle ? [vehicle.make, vehicle.model, vehicle.plate].filter(Boolean).join(' ') : '', undefined, branchId);
   const shortages = stock.filter((item) => item.shortage > 0);
   const warnings = [...summary.warnings];
   if (shortages.length) warnings.push('Há peças faltantes. A OS pode ser aberta, mas só poderá ser concluída após registrar a entrada das peças no estoque.');
   if (items.some((item) => item.newInventory)) warnings.push('As peças ainda não cadastradas serão criadas no estoque com saldo zero.');
   if (!vehicle) warnings.push('Veículo não informado para este atendimento.');
-  return { customer, vehicle, mechanic, items, subtotal, discount, total, notes, summary, stock, shortages, warnings: [...new Set(warnings)], input: { customer: customer.id ? { id: customer.id } : { name: customer.name, phone: customer.phone, email: customer.email, document: customer.document }, vehicle: vehicle ? vehicle.id ? { id: vehicle.id } : { plate: vehicle.plate, make: vehicle.make, model: vehicle.model, year: vehicle.year, km: vehicle.km } : null, mechanic: mechanic ? { id: mechanic.id } : null, items, discount, notes } };
+  return { branchId, customer, vehicle, mechanic, items, subtotal, discount, total, notes, summary, stock, shortages, warnings: [...new Set(warnings)], input: { branchId, customer: customer.id ? { id: customer.id } : { name: customer.name, phone: customer.phone, email: customer.email, document: customer.document }, vehicle: vehicle ? vehicle.id ? { id: vehicle.id } : { plate: vehicle.plate, make: vehicle.make, model: vehicle.model, year: vehicle.year, km: vehicle.km } : null, mechanic: mechanic ? { id: mechanic.id } : null, items, discount, notes } };
 }
 
 function requestRecord(store, kind, key, payload, fn) {
@@ -253,13 +254,13 @@ export function createIntake(store, payload, { idempotencyKey } = {}) {
       }
       return { ...item, inventoryId: inventory.id, sku: inventory.sku, newInventory: false };
     });
-    const quote = store.save('quotes', { customerId: customer.id, vehicleId: vehicle?.id || null, mechanicId: preview.mechanic?.id || null, items, discount: preview.discount, notes: preview.notes, source: 'service_intake' });
+    const quote = store.save('quotes', { branchId: preview.branchId, customerId: customer.id, vehicleId: vehicle?.id || null, mechanicId: preview.mechanic?.id || null, items, discount: preview.discount, notes: preview.notes, source: 'service_intake' });
     store.approveQuote(quote.id);
     const initial = store.convertQuote(quote.id);
     const summary = calculateOrderSummary(store, initial);
     const order = store.persistDomain('orders', { ...initial, intakeSource: 'operator_instruction', commissionSnapshot: summary, commissionStatus: 'estimated' });
     store.addActivity('service_intake', `${order.number} · atendimento organizado`, { orderId: order.id, mechanicId: order.mechanicId, total: order.total, totalCommission: summary.totalCommission, createdCustomer: preview.customer.isNew, createdVehicle: Boolean(preview.vehicle?.isNew), createdInventory });
-    const stock = stockForItems(store, order.items, [order.vehicleLabel, order.plate].filter(Boolean).join(' '), order.id);
+    const stock = stockForItems(store, order.items, [order.vehicleLabel, order.plate].filter(Boolean).join(' '), order.id, order.branchId || 'main');
     return { order, summary, stock, shortages: stock.filter((item) => item.shortage > 0), warnings: preview.warnings, pdfUrl: `/api/orders/${order.id}/pdf`, createdCustomer: preview.customer.isNew, createdVehicle: Boolean(preview.vehicle?.isNew), createdInventory };
   }));
 }
@@ -267,7 +268,7 @@ export function createIntake(store, payload, { idempotencyKey } = {}) {
 export function orderSummary(store, orderId) {
   const order = store.get('orders', orderId);
   const summary = order.commissionSnapshot || calculateOrderSummary(store, order);
-  const stock = order.status === 'completed' ? order.items.filter((item) => item.kind === 'part').map((item) => ({ inventoryId: item.inventoryId, description: item.description, required: item.quantity, shortage: 0, status: 'consumed', supplierOptions: null })) : stockForItems(store, order.items, [order.vehicleLabel, order.plate].filter(Boolean).join(' '), order.id);
+  const stock = order.status === 'completed' ? order.items.filter((item) => item.kind === 'part').map((item) => ({ inventoryId: item.inventoryId, description: item.description, required: item.quantity, shortage: 0, status: 'consumed', supplierOptions: null })) : stockForItems(store, order.items, [order.vehicleLabel, order.plate].filter(Boolean).join(' '), order.id, order.branchId || 'main');
   return { order, summary: { ...summary, commissionStatus: order.status === 'completed' ? 'payable' : 'estimated' }, stock, shortages: stock.filter((item) => item.shortage > 0), pdfUrl: `/api/orders/${order.id}/pdf` };
 }
 
@@ -291,9 +292,11 @@ export function receiveStock(store, payload) {
     const quantity = number(payload.quantity, 'Quantidade recebida', { min: 0.000001, max: 1e9 });
     const supplier = payload.supplierId ? store.get('suppliers', text(payload.supplierId, 'Fornecedor', { max: 100 })) : null;
     const cost = optionalNumber(payload.unitCost, 'Custo unitário', { max: 1e9 });
-    const updated = store.save('inventory', { quantity: Number((item.quantity + quantity).toFixed(6)), ...(cost !== null ? { cost, costKnown: true } : {}), ...(supplier ? { supplierId: supplier.id, supplier: supplier.name } : {}) }, item.id);
+    const branchId = store.validateBranch(payload.branchId);
+    store.adjustStock(item.id, quantity, { branchId, reason: 'Recebimento de peças', sourceId: payload.requestId || '' });
+    const updated = store.save('inventory', { ...(cost !== null ? { cost, costKnown: true } : {}), ...(supplier ? { supplierId: supplier.id, supplier: supplier.name } : {}) }, item.id);
     store.addActivity('stock_received', `Entrada de ${quantity} ${item.unit} de ${item.name}`, { inventoryId: item.id, quantity, unitCost: cost, supplierId: supplier?.id || null, balance: updated.quantity });
-    return { item: updated, received: quantity, availability: store.inventoryAvailability(item.id) };
+    return { item: updated, received: quantity, branchId, availability: store.inventoryAvailability(item.id, undefined, branchId) };
   }));
 }
 

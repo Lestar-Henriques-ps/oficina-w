@@ -4,12 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { gzip, gunzip } from 'node:zlib';
+import { readUserSession } from './platform.mjs';
 
 const zip = promisify(gzip), unzip = promisify(gunzip);
 export const CLOUD_LIMITS = Object.freeze({ workspaceBytes: 64 * 1024 * 1024, compressedBytes: 48 * 1024 * 1024, serializedBytes: 90 * 1024 * 1024, files: 1500, requestBytes: 4 * 1024 * 1024, responseBytes: 4 * 1024 * 1024, requestMs: 90_000 });
 const COOKIE = '__Host-oficina_session';
 const SESSION_SECONDS = 12 * 60 * 60;
-const PATH = /^(?:app\.sqlite|(?:workbooks|attachments)\/[a-f0-9-]{36}\.(?:xlsx|csv|png|jpg|webp))$/i;
+const PATH = /^(?:app\.sqlite|\.assistant\.key|\.platform-key|workbooks\/[a-f0-9-]{36}\.(?:xlsx|csv)|attachments\/[a-f0-9-]{36}\.(?:png|jpg|webp|pdf|mp4|webm))$/i;
 const fail = (message, status = 503) => Object.assign(new Error(message), { status });
 const digest = (value) => createHash('sha256').update(value).digest('hex');
 const equal = (a, b) => timingSafeEqual(createHash('sha256').update(String(a)).digest(), createHash('sha256').update(String(b)).digest());
@@ -85,6 +86,11 @@ export async function packWorkspace(directory) {
     files.push({ path: relative, size: data.length, sha256: digest(data), data: data.toString('base64') });
   };
   await add('app.sqlite');
+  // Local installs need these exact keys to restore their encrypted credentials.
+  // Cloud installs use OFICINA_ENCRYPTION_KEY and never create these files.
+  for (const keyFile of ['.assistant.key', '.platform-key']) {
+    try { await add(keyFile); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
   for (const folder of ['workbooks', 'attachments']) {
     let entries;
     try { entries = await readdir(join(directory, folder), { withFileTypes: true }); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
@@ -140,6 +146,11 @@ export async function ensureCloudSchema(pool) {
         ); CREATE TABLE IF NOT EXISTS oficina_login_attempts (
           bucket TEXT PRIMARY KEY, failures INTEGER NOT NULL DEFAULT 0,
           window_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        ); CREATE TABLE IF NOT EXISTS oficina_workspace_backups (
+          id BIGSERIAL PRIMARY KEY, workspace_id TEXT NOT NULL, day DATE NOT NULL,
+          snapshot BYTEA NOT NULL, checksum TEXT NOT NULL, bytes BIGINT NOT NULL,
+          revision BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          UNIQUE(workspace_id,day)
         );`);
         await client.query('COMMIT');
       } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; }
@@ -159,7 +170,7 @@ export async function withCloudWorkspace(pool, workspaceId, work) {
     await client.query('BEGIN'); inTransaction = true;
     await client.query("SET LOCAL lock_timeout = '70s'; SET LOCAL statement_timeout = '85s'; SET LOCAL idle_in_transaction_session_timeout = '100s'");
     await client.query('INSERT INTO oficina_workspaces(id) VALUES($1) ON CONFLICT(id) DO NOTHING', [workspaceId]);
-    const { rows } = await client.query('SELECT snapshot,checksum,revision FROM oficina_workspaces WHERE id=$1 FOR UPDATE', [workspaceId]);
+    const { rows } = await client.query('SELECT snapshot,checksum,revision,bytes FROM oficina_workspaces WHERE id=$1 FOR UPDATE', [workspaceId]);
     const current = rows[0];
     if (current.snapshot && digest(current.snapshot) !== current.checksum) throw fail('A integridade do armazenamento remoto não pôde ser confirmada.');
     directory = await mkdtemp(join(tmpdir(), 'oficina-cloud-'));
@@ -171,6 +182,10 @@ export async function withCloudWorkspace(pool, workspaceId, work) {
     }
     const snapshot = await packWorkspace(directory);
     if (snapshot.checksum !== current.checksum) {
+      if (current.snapshot) {
+        await client.query("INSERT INTO oficina_workspace_backups(workspace_id,day,snapshot,checksum,bytes,revision) VALUES($1,(now() AT TIME ZONE 'America/Sao_Paulo')::date,$2,$3,$4,$5) ON CONFLICT(workspace_id,day) DO NOTHING", [workspaceId, current.snapshot, current.checksum, current.bytes || 0, current.revision]);
+        await client.query("DELETE FROM oficina_workspace_backups WHERE workspace_id=$1 AND day < (now() AT TIME ZONE 'America/Sao_Paulo')::date - 6", [workspaceId]);
+      }
       await client.query('UPDATE oficina_workspaces SET snapshot=$2,checksum=$3,bytes=$4,revision=revision+1,updated_at=now() WHERE id=$1', [workspaceId, snapshot.data, snapshot.checksum, snapshot.bytes]);
     }
     await client.query('COMMIT'); inTransaction = false;
@@ -251,9 +266,13 @@ async function login(req, res, config, pool) {
     ON CONFLICT(bucket) DO UPDATE SET failures=CASE WHEN oficina_login_attempts.window_at < now()-interval '15 minutes' THEN 1 ELSE oficina_login_attempts.failures+1 END,
     window_at=CASE WHEN oficina_login_attempts.window_at < now()-interval '15 minutes' THEN now() ELSE oficina_login_attempts.window_at END RETURNING failures`, [bucket]);
   if (rows[0].failures > 8) { res.setHeader('Retry-After', '900'); return json(res, 429, { error: 'Muitas tentativas. Aguarde 15 minutos para tentar novamente.' }); }
+  if (body.email) { req.body = body; req.oficinaLoginBucket = bucket; return false; }
   if (!equal(body.password, config.password)) return json(res, 401, { error: 'Senha inválida.' });
   await pool.query('DELETE FROM oficina_login_attempts WHERE bucket=$1', [bucket]);
-  res.setHeader('Set-Cookie', `${COOKIE}=${createSession(config)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_SECONDS}`);
+  res.setHeader('Set-Cookie', [
+    `${COOKIE}=${createSession(config)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_SECONDS}`,
+    '__Host-oficina_user=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0',
+  ]);
   return json(res, 200, { required: true, authenticated: true, workshop: 'Oficina' });
 }
 
@@ -282,22 +301,36 @@ export function createCloudHandler(createApp, { env = process.env, pool: supplie
       const pathname = new URL(req.url, 'https://oficina.invalid').pathname;
       if (Number(req.headers['content-length'] || 0) > CLOUD_LIMITS.requestBytes) return json(res, 413, { error: 'Na prévia em nuvem, envie arquivos de até 3 MB.' });
       const authenticated = verifySession(cookieValue(req), config);
-      if (pathname === '/api/auth/session' && req.method === 'GET') return json(res, 200, { required: true, authenticated, workshop: 'Oficina' });
-      if (pathname === '/api/health' && req.method === 'GET') return json(res, 200, { ok: true, app: 'oficina', mode: 'cloud', database: 'postgresql', configured: true });
+      const namedSession = readUserSession(req, config.sessionSecret);
+      const publicRoute = req.method === 'GET' && (pathname === '/api/public/catalog' || /^\/api\/public\/catalog\/images\/[a-zA-Z0-9-]+$/.test(pathname)) || req.method === 'POST' && pathname === '/api/public/shop-orders';
+      const integrationRoute = pathname.startsWith('/api/v1/') && /^Bearer\s+ofc_[a-zA-Z0-9_-]+$/i.test(String(req.headers.authorization || ''));
+      if (pathname === '/api/auth/session' && req.method === 'GET' && (authenticated || !namedSession)) return json(res, 200, { required: true, authenticated, workshop: 'Oficina' });
+      if (pathname === '/api/health' && req.method === 'GET') return json(res, 200, { ok: true, app: 'oficina', version: '0.3.0', mode: 'cloud', database: 'postgresql', configured: true });
       if (pathname === '/api/auth/logout' && req.method === 'POST') {
-        res.setHeader('Set-Cookie', `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`);
+        res.setHeader('Set-Cookie', [`${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`, '__Host-oficina_user=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0']);
         return json(res, 200, { required: true, authenticated: false });
       }
-      if (pathname !== '/api/auth/login' && !authenticated) return json(res, 401, { error: 'Entre na Oficina para continuar.', code: 'AUTH_REQUIRED' });
+      if (pathname !== '/api/auth/login' && !authenticated && !namedSession && !publicRoute && !integrationRoute) return json(res, 401, { error: 'Entre na Oficina para continuar.', code: 'AUTH_REQUIRED' });
       const pool = suppliedPool || await getPool(config);
-      if (pathname === '/api/auth/login' && req.method === 'POST') return await login(req, res, config, pool);
-      if (!authenticated) return json(res, 401, { error: 'Entre na Oficina para continuar.', code: 'AUTH_REQUIRED' });
+      if (pathname === '/api/auth/login' && req.method === 'POST') { const handled = await login(req, res, config, pool); if (handled !== false) return; }
+      if (publicRoute && req.method === 'POST') {
+        await ensureCloudSchema(pool);
+        const ip = String(req.headers['x-vercel-forwarded-for'] || req.headers['x-real-ip'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
+        const bucket = digest(`shop:${config.workspaceId}:${ip}`);
+        const { rows } = await pool.query("INSERT INTO oficina_login_attempts(bucket,failures) VALUES($1,1) ON CONFLICT(bucket) DO UPDATE SET failures=CASE WHEN oficina_login_attempts.window_at < now()-interval '15 minutes' THEN 1 ELSE oficina_login_attempts.failures+1 END,window_at=CASE WHEN oficina_login_attempts.window_at < now()-interval '15 minutes' THEN now() ELSE oficina_login_attempts.window_at END RETURNING failures", [bucket]);
+        if (rows[0].failures > 10) return json(res, 429, { error: 'Limite de pedidos atingido. Aguarde alguns minutos.' });
+      }
+      req.oficinaMaster = authenticated;
+      req.oficinaBackupStore = {
+        list: async () => (await pool.query("SELECT id::text, to_char(day,'YYYY-MM-DD') AS date,bytes,revision,created_at AS \"createdAt\" FROM oficina_workspace_backups WHERE workspace_id=$1 ORDER BY day DESC LIMIT 7", [config.workspaceId])).rows,
+        get: async id => /^\d+$/.test(id) ? (await pool.query("SELECT snapshot, to_char(day,'YYYY-MM-DD') AS date FROM oficina_workspace_backups WHERE workspace_id=$1 AND id=$2", [config.workspaceId, id])).rows[0] : null,
+      };
       await withCloudWorkspace(pool, config.workspaceId, async (dataDir) => {
         const remainingMs = requestDeadline - Date.now() - 5000;
         if (remainingMs < 1000) throw fail('Há outro atendimento em processamento. Aguarde sua conclusão e tente novamente.', 503);
         // Include pool/row-lock waits in the request budget and reserve time for the commit.
         req.oficinaRequestDeadline = requestDeadline - 5000;
-        const app = createApp({ dataDir, cloud: true });
+        const app = createApp({ dataDir, cloud: true, sessionSecret: config.sessionSecret });
         let timeout;
         try {
           captured = captureResponse(res);
@@ -311,6 +344,7 @@ export function createCloudHandler(createApp, { env = process.env, pool: supplie
           app.locals.store.close();
         }
       });
+      if (req.oficinaLoginBucket && res.statusCode < 400) await pool.query('DELETE FROM oficina_login_attempts WHERE bucket=$1', [req.oficinaLoginBucket]);
       captured.flush();
     } catch (error) {
       captured?.restore();

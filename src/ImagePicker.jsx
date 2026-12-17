@@ -24,7 +24,7 @@ export default function ImagePicker({ value = [], onChange, label = 'Fotos da pe
     finally { if (uploaded.length) onChange([...new Set([...value, ...uploaded])]); setBusy(false); }
   }
   return <div className="image-picker full"><span className="field-caption">{label}</span><div className="image-picker-grid">
-    {value.map(id => <div className="image-picker-item" key={id}><img src={`/api/attachments/${encodeURIComponent(id)}/content`} alt="Imagem cadastrada da peça"/><button type="button" aria-label="Remover imagem do cadastro" onClick={() => onChange(value.filter(item => item !== id))}><X size={14}/></button></div>)}
+    {value.map(id => <div className="image-picker-item" key={id}><img src={`/api/attachments/${encodeURIComponent(id)}/content`} alt={label}/><button type="button" aria-label="Remover imagem do cadastro" onClick={() => onChange(value.filter(item => item !== id))}><X size={14}/></button></div>)}
     {value.length < max && <button className="image-picker-add" type="button" disabled={busy} onClick={() => input.current?.click()}>{busy ? <Loader2 size={20} className="spin"/> : <Camera size={22}/>}<span>{busy ? 'Enviando…' : 'Adicionar foto'}</span></button>}
   </div><input ref={input} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={upload}/><small>PNG, JPEG ou WebP · até 3 MB por imagem.</small>{error && <p className="form-error" role="alert">{error}</p>}</div>;
 }

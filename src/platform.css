@@ -1,0 +1,18 @@
+.platform-view {min-width:0; display:grid;gap:20px}
+.platform-view .page-heading {margin-bottom:0}
+.platform-card {padding:20px;min-width:0}
+.platform-card .card-head {padding:0 0 18px}
+.platform-card .form-grid {padding:0}
+.platform-card p {line-height:1.6}
+.platform-card .muted {margin-top:16px}
+.platform-actions {display:flex;align-items:center;justify-content:flex-end;gap:12px;margin-top:18px;flex-wrap:wrap}
+.platform-check {display:flex;align-items:center;gap:9px;min-height:36px;font-size:13px}
+.platform-check input {width:16px;min-height:16px;height:16px}
+.platform-secret {display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:14px}
+.platform-secret code {overflow-wrap:anywhere;background:var(--pwr-surface-subtle);padding:12px;border-radius:6px;user-select:all}
+.platform-card pre {white-space:pre-wrap;overflow-wrap:anywhere;background:var(--pwr-surface-subtle);padding:16px;border-radius:6px;margin:12px 0;font-size:12px}
+.platform-card summary {cursor:pointer;font-weight:600}
+.platform-empty {padding:20px;color:var(--muted)}
+.platform-view table small {display:block;color:var(--muted);margin-top:3px}
+.platform-connections .page-heading h1 {font-size:22px;line-height:30px}
+.platform-connections {margin-top:24px}

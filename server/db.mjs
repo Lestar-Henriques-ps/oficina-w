@@ -147,10 +147,13 @@ export function createStore(dataDir) {
     CREATE TABLE IF NOT EXISTS services (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS contactRequests (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS operation_requests (id TEXT PRIMARY KEY, kind TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS stock_balances (inventory_id TEXT NOT NULL REFERENCES inventory(id), branch_id TEXT NOT NULL, quantity REAL NOT NULL CHECK(quantity>=0), PRIMARY KEY(inventory_id,branch_id));
     CREATE INDEX IF NOT EXISTS activities_created ON activities(created_at);
     CREATE INDEX IF NOT EXISTS chat_created ON chat_messages(created_at);
   `);
+  db.exec("INSERT INTO stock_balances(inventory_id,branch_id,quantity) SELECT id,'main',CAST(json_extract(data,'$.quantity') AS REAL) FROM inventory WHERE NOT EXISTS(SELECT 1 FROM stock_balances WHERE inventory_id=inventory.id)");
   let txDepth = 0;
+  const reservationProviders = [];
 
   const table = (collection) => {
     if (!COLLECTIONS.has(collection)) fail('Coleção não disponível.', 404);
@@ -216,6 +219,40 @@ export function createStore(dataDir) {
   }
   if (getSetting('companyName') === undefined) setSetting('companyName', 'Minha oficina');
 
+  function validateBranch(value = 'main') {
+    const id = text(value || 'main', 'Filial', { required: true, max: 100 });
+    const branches = getSetting('branchCatalog') || [{ id: 'main', name: 'Matriz', active: true }];
+    if (!branches.some(branch => branch.id === id && branch.active !== false)) fail('Selecione uma filial ativa.', 400);
+    return id;
+  }
+  function registerBranches(branches) {
+    if (!Array.isArray(branches) || !branches.some(branch => branch.id === 'main')) fail('O cadastro de filiais precisa incluir a matriz.');
+    const value = branches.map(branch => ({ id: text(branch.id, 'Filial', { required: true, max: 100 }), name: text(branch.name, 'Nome da filial', { required: true, max: 200 }), active: branch.active !== false }));
+    if (JSON.stringify(getSetting('branchCatalog')) !== JSON.stringify(value)) setSetting('branchCatalog', value);
+  }
+  function branchStock(inventoryId, branchId = 'main') {
+    get('inventory', inventoryId);
+    return Number(db.prepare('SELECT quantity FROM stock_balances WHERE inventory_id=? AND branch_id=?').get(inventoryId, branchId)?.quantity || 0);
+  }
+  function adjustStock(inventoryId, delta, { branchId = 'main', reason = '', sourceId = '', excludeOrderId } = {}) {
+    branchId = validateBranch(branchId);
+    delta = number(delta, 'Movimentação', { min: -1e9, max: 1e9 });
+    return transaction(() => {
+      const item = get('inventory', inventoryId);
+      const balance = Math.round((branchStock(inventoryId, branchId) + delta) * 1e6) / 1e6;
+      if (balance < 0 || balance + 1e-8 < reservedQuantity(inventoryId, excludeOrderId, branchId)) fail('Saldo insuficiente na filial, considerando as reservas.', 409);
+      db.prepare('INSERT INTO stock_balances(inventory_id,branch_id,quantity) VALUES(?,?,?) ON CONFLICT(inventory_id,branch_id) DO UPDATE SET quantity=excluded.quantity').run(inventoryId, branchId, balance);
+      const total = Number(db.prepare('SELECT SUM(quantity) AS quantity FROM stock_balances WHERE inventory_id=?').get(inventoryId).quantity || 0);
+      const updated = persist('inventory', { ...item, quantity: Number(total.toFixed(6)), updatedAt: now() });
+      addActivity('stock_movement', `${item.name} · ${delta > 0 ? '+' : ''}${delta} ${item.unit}`, { inventoryId, branchId, quantity: delta, reason: text(reason, 'Motivo', { max: 500 }), sourceId: text(sourceId, 'Origem', { max: 200 }) });
+      return { item: updated, branchQuantity: balance };
+    });
+  }
+  function registerReservationProvider(provider) {
+    if (typeof provider !== 'function') fail('Provedor de reservas inválido.');
+    reservationProviders.push(provider);
+  }
+
   function quoteValues(input) {
     const customerId = text(input.customerId, 'Cliente', { required: true });
     const customer = get('customers', customerId);
@@ -243,7 +280,7 @@ export function createStore(dataDir) {
     const mechanicId = text(input.mechanicId, 'Mecânico');
     const mechanic = mechanicId ? get('mechanics', mechanicId) : null;
     if (mechanic && !mechanic.active) fail('O mecânico selecionado está inativo.');
-    return { customerId, customerName: customer.name, vehicleId: vehicleId || null, vehicleLabel: vehicle ? `${vehicle.make} ${vehicle.model}`.trim() : '', plate: vehicle?.plate || '', mechanicId: mechanic?.id || null, mechanicName: mechanic?.name || '', items, subtotal, discount, total: money(subtotal - discount), notes: text(input.notes, 'Observações', { max: 5000 }) };
+    return { branchId: validateBranch(input.branchId), customerId, customerName: customer.name, vehicleId: vehicleId || null, vehicleLabel: vehicle ? `${vehicle.make} ${vehicle.model}`.trim() : '', plate: vehicle?.plate || '', mechanicId: mechanic?.id || null, mechanicName: mechanic?.name || '', items, subtotal, discount, total: money(subtotal - discount), notes: text(input.notes, 'Observações', { max: 5000 }) };
   }
 
   function fillUnknownOrderCosts(inventoryId, cost) {
@@ -288,12 +325,19 @@ export function createStore(dataDir) {
         if (!/^[A-Z0-9]{5,10}$/.test(plate)) fail('Informe uma placa válida.');
         const year = input.year === undefined || input.year === '' || input.year === null ? null : number(input.year, 'Ano', { min: 1900, max: new Date().getUTCFullYear() + 2 });
         if (year !== null && !Number.isInteger(year)) fail('Ano deve ser inteiro.');
-        value = { ...base, customerId, plate, make: text(input.make, 'Marca', { max: 100 }), model: text(input.model, 'Modelo', { required: true, max: 150 }), year, km: number(input.km, 'Quilometragem', { fallback: 0, max: 10000000 }) };
+        value = { ...base, customerId, plate, make: text(input.make, 'Marca', { max: 100 }), model: text(input.model, 'Modelo', { required: true, max: 150 }), color: text(input.color, 'Cor', {max:80}), fuel: text(input.fuel, 'Combustível', {max:100}), imageIds: ids(input.imageIds, 'Imagens do veículo'), year, km: number(input.km, 'Quilometragem', { fallback: 0, max: 10000000 }) };
       } else if (collection === 'inventory') {
         const supplierId = text(input.supplierId, 'Fornecedor vinculado');
         if (supplierId) get('suppliers', supplierId);
         value = { ...base, sku: text(input.sku, 'Código/SKU', { required: true, max: 100 }).toUpperCase(), name: text(input.name, 'Nome do item', { required: true, max: 250 }), category: text(input.category, 'Categoria', { max: 100 }), quantity: number(input.quantity, 'Quantidade', { fallback: 0, max: 1e9 }), minQuantity: number(input.minQuantity, 'Estoque mínimo', { fallback: 0, max: 1e9 }), unit: text(input.unit || 'un', 'Unidade', { max: 20 }), cost: money(number(input.cost, 'Custo', { fallback: 0, max: 1e9 })), costKnown: Object.hasOwn(payload, 'costKnown') ? payload.costKnown === true : Object.hasOwn(payload, 'cost') && payload.cost !== undefined && payload.cost !== null && payload.cost !== '' ? true : Boolean(old && old.costKnown !== false), salePrice: money(number(input.salePrice, 'Preço de venda', { fallback: 0, max: 1e9 })), location: text(input.location, 'Localização', { max: 150 }), supplier: text(input.supplier, 'Fornecedor', { max: 200 }), supplierId: supplierId || null, imageIds: ids(input.imageIds, 'Imagens da peça'), commissionPercent: optionalNumber(input.commissionPercent, 'Comissão da peça', { max: 100 }) };
-        if (old && value.quantity + 1e-8 < reservedQuantity(old.id)) fail('A quantidade não pode ficar abaixo do estoque reservado nas ordens abertas.', 409);
+        if (!old || Object.hasOwn(payload, 'quantity')) {
+          const branchId = validateBranch(payload.branchId);
+          const branchQuantity = value.quantity;
+          if (old && branchQuantity + 1e-8 < reservedQuantity(old.id, undefined, branchId)) fail('A quantidade não pode ficar abaixo do estoque reservado nas ordens abertas.', 409);
+          const other = old ? Number(db.prepare('SELECT COALESCE(SUM(quantity),0) AS quantity FROM stock_balances WHERE inventory_id=? AND branch_id<>?').get(old.id, branchId).quantity) : 0;
+          value.quantity = Number((branchQuantity + other).toFixed(6));
+          value._stockWrite = { branchId, quantity: branchQuantity };
+        }
       } else if (collection === 'mechanics') {
         value = { ...base, name: text(input.name, 'Nome do mecânico', { required: true, max: 200 }), phone: text(input.phone, 'Telefone', { max: 40 }), active: input.active !== false, commission: commissionRules(input.commission), notes: text(input.notes, 'Observações', { max: 2000 }) };
       } else if (collection === 'suppliers') {
@@ -326,7 +370,9 @@ export function createStore(dataDir) {
         if (!['income', 'expense'].includes(input.type)) fail('Selecione entrada ou saída para o registro.');
         value = { ...base, date: date(input.date), description: text(input.description, 'Descrição', { required: true, max: 500 }), amount: money(number(input.amount, 'Valor', { max: 1e12 })), type: input.type, category: text(input.category, 'Categoria', { max: 150 }) };
       }
+      const stockWrite = value._stockWrite; delete value._stockWrite;
       persist(collection, value);
+      if (stockWrite) db.prepare('INSERT INTO stock_balances(inventory_id,branch_id,quantity) VALUES(?,?,?) ON CONFLICT(inventory_id,branch_id) DO UPDATE SET quantity=excluded.quantity').run(value.id, stockWrite.branchId, stockWrite.quantity);
       if (collection === 'inventory' && value.costKnown && (!old || old.costKnown === false || old.cost !== value.cost)) fillUnknownOrderCosts(value.id, value.cost);
       addActivity(old ? 'updated' : 'created', `${old ? 'Atualização' : 'Cadastro'}: ${value.number || value.name || value.plate || value.description || collection}`, { collection, id: value.id });
       return value;
@@ -343,18 +389,21 @@ export function createStore(dataDir) {
       return updated;
     });
   }
-  function reservedQuantity(inventoryId, excludeOrderId) {
-    return Number(list('orders').filter((order) => order.id !== excludeOrderId && order.status !== 'completed').reduce((total, order) => total + (order.reservations || []).filter((reservation) => reservation.inventoryId === inventoryId).reduce((sum, reservation) => sum + reservation.quantity, 0), 0).toFixed(6));
+  function reservedQuantity(inventoryId, excludeOrderId, branchId) {
+    const orders = list('orders').filter((order) => order.id !== excludeOrderId && order.status !== 'completed' && (!branchId || (order.branchId || 'main') === branchId)).reduce((total, order) => total + (order.reservations || []).filter((reservation) => reservation.inventoryId === inventoryId).reduce((sum, reservation) => sum + reservation.quantity, 0), 0);
+    const external = reservationProviders.reduce((sum, provider) => sum + number(provider(inventoryId, { branchId, excludeOrderId }) || 0, 'Reserva externa', { max: 1e12 }), 0);
+    return Number((orders + external).toFixed(6));
   }
-  function inventoryAvailability(inventoryId, excludeOrderId) {
+  function inventoryAvailability(inventoryId, excludeOrderId, branchId) {
     const item = get('inventory', inventoryId);
-    const reserved = reservedQuantity(inventoryId, excludeOrderId);
-    return { inventoryId, quantity: item.quantity, reservedQuantity: reserved, availableQuantity: Math.max(0, Number((item.quantity - reserved).toFixed(6))) };
+    const quantity = branchId ? branchStock(inventoryId, branchId) : item.quantity;
+    const reserved = reservedQuantity(inventoryId, excludeOrderId, branchId);
+    return { inventoryId, quantity, reservedQuantity: reserved, availableQuantity: Math.max(0, Number((quantity - reserved).toFixed(6))) };
   }
-  function orderReservations(items) {
+  function orderReservations(items, branchId = 'main') {
     const requirements = new Map();
     for (const item of items) if (item.kind === 'part' && item.inventoryId) requirements.set(item.inventoryId, (requirements.get(item.inventoryId) || 0) + item.quantity);
-    return [...requirements].map(([inventoryId, quantity]) => ({ inventoryId, quantity: Math.min(quantity, inventoryAvailability(inventoryId).availableQuantity) })).filter((entry) => entry.quantity > 0);
+    return [...requirements].map(([inventoryId, quantity]) => ({ inventoryId, quantity: Math.min(quantity, inventoryAvailability(inventoryId, undefined, branchId).availableQuantity) })).filter((entry) => entry.quantity > 0);
   }
   function convertQuote(id) {
     return transaction(() => {
@@ -363,7 +412,7 @@ export function createStore(dataDir) {
       if (existing) return existing;
       if (quote.status !== 'approved') fail('Registre a aprovação do cliente antes de criar a ordem de serviço.', 409);
       const timestamp = now();
-      const initial = { ...quote, id: randomUUID(), number: sequence('OS'), quoteId: id, status: 'waiting', stockApplied: false, reservations: orderReservations(quote.items), createdAt: timestamp, updatedAt: timestamp, completedAt: null, integrationStatus: 'local', externalId: null, untrackedParts: quote.items.filter((item) => item.kind === 'part' && !item.inventoryId).map((item) => item.description) };
+      const initial = { ...quote, branchId: quote.branchId || 'main', id: randomUUID(), number: sequence('OS'), quoteId: id, status: 'waiting', stockApplied: false, reservations: orderReservations(quote.items, quote.branchId || 'main'), createdAt: timestamp, updatedAt: timestamp, completedAt: null, integrationStatus: 'local', externalId: null, untrackedParts: quote.items.filter((item) => item.kind === 'part' && !item.inventoryId).map((item) => item.description) };
       const order = persist('orders', { ...initial, commissionSnapshot: calculateCommissionSummary({ get, getSetting }, initial), commissionStatus: 'estimated' });
       persist('quotes', { ...quote, status: 'converted', orderId: order.id, updatedAt: timestamp });
       addActivity('order_created', `${order.number} criada a partir de ${quote.number}`, { orderId: order.id, quoteId: id });
@@ -384,13 +433,13 @@ export function createStore(dataDir) {
         }
         for (const [inventoryId, quantity] of requirements) {
           const item = get('inventory', inventoryId);
-          const available = inventoryAvailability(inventoryId, order.id).availableQuantity;
+          const available = inventoryAvailability(inventoryId, order.id, order.branchId || 'main').availableQuantity;
           if (available + 1e-8 < quantity) fail(`Estoque insuficiente: ${item.name}. Disponível para esta OS: ${available}; necessário: ${quantity}.`, 409, { inventoryId, available, required: quantity });
         }
         for (const [inventoryId, quantity] of requirements) {
           const item = get('inventory', inventoryId);
           const remaining = Math.max(0, Number((item.quantity - quantity).toFixed(6)));
-          persist('inventory', { ...item, quantity: remaining, updatedAt: now() });
+          adjustStock(inventoryId, -quantity, { branchId: order.branchId || 'main', sourceId: order.id, reason: 'Conclusão da OS', excludeOrderId: order.id });
           addActivity('stock_consumed', `${order.number} · baixa de ${quantity} ${item.unit} de ${item.name}`, { inventoryId, orderId: id, quantity, balance: remaining });
         }
       }
@@ -434,7 +483,7 @@ export function createStore(dataDir) {
     const vehicles = list('vehicles');
     const quotes = list('quotes');
     const orders = list('orders');
-    const inventory = list('inventory').map((item) => ({ ...item, imageIds: item.imageIds || [], ...inventoryAvailability(item.id) }));
+    const inventory = list('inventory').map((item) => ({ ...item, imageIds: item.imageIds || [], ...inventoryAvailability(item.id), branchBalances: db.prepare('SELECT branch_id AS branchId,quantity FROM stock_balances WHERE inventory_id=? ORDER BY branch_id').all(item.id).map(balance => ({ ...balance, ...inventoryAvailability(item.id, undefined, balance.branchId) })) }));
     const invoices = list('invoices');
     const records = list('records');
     const settings = Object.fromEntries(['companyName', 'companyDocument', 'companyMunicipality', 'companyMunicipalRegistration', 'serviceCode'].map((key) => [key, getSetting(key) || '']));
@@ -442,5 +491,5 @@ export function createStore(dataDir) {
     return { customers, vehicles, quotes, orders, inventory, invoices, records, activities: list('activities').slice(0, 120), settings, chatMessages: list('chatMessages').slice(0, 200).reverse(), dashboard: { activeOrders: orders.filter((order) => order.status !== 'completed').length, pendingQuotes: quotes.filter((quote) => ['draft', 'awaiting_approval'].includes(quote.status)).length, completedOrders: completed.length, completedValue: money(completed.reduce((sum, order) => sum + order.total, 0)), inventoryValue: money(inventory.reduce((sum, item) => sum + item.quantity * item.cost, 0)), lowStock: inventory.filter((item) => item.quantity <= item.minQuantity).length, customers: customers.length, cashBalance: money(records.reduce((sum, item) => sum + (item.type === 'income' ? item.amount : -item.amount), 0)) } };
   }
 
-  return { raw: db, dataDir, list, get, save, transaction, state, approveQuote, convertQuote, transitionOrder, prepareInvoice, addActivity, getSetting, setSetting, addChat, inventoryAvailability, persistDomain: persist, close: () => db.close() };
+  return { raw: db, dataDir, list, get, save, transaction, state, approveQuote, convertQuote, transitionOrder, prepareInvoice, addActivity, getSetting, setSetting, addChat, inventoryAvailability, branchStock, adjustStock, registerBranches, validateBranch, registerReservationProvider, persistDomain: persist, close: () => db.close() };
 }

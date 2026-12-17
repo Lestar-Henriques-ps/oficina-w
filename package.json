@@ -1,7 +1,7 @@
 {
   "name": "oficina",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "engines": {
     "node": "24.x"
@@ -22,7 +22,8 @@
     "pdfkit": "0.21.0",
     "pg": "8.23.1",
     "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "react-dom": "^19.2.0",
+    "saxes": "6.0.0"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^5.1.0",
