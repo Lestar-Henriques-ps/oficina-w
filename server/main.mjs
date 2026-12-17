@@ -12,6 +12,9 @@ import { registerPlatformRoutes } from './platform.mjs';
 import { registerBusinessRoutes } from './business.mjs';
 import { registerWorkshopRoutes } from './workshop.mjs';
 import { registerVehicleImageRoutes } from './vehicle-images.mjs';
+import {registerAccountRoutes} from './account.mjs';
+import {registerAgentRoutes} from './agents.mjs';
+import {registerReadinessRoutes} from './readiness.mjs';
 
 const projectDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const writable = new Set(['customers', 'vehicles', 'inventory', 'quotes', 'orders', 'records']);
@@ -59,7 +62,7 @@ export function createApp({ dataDir = process.env.OFICINA_DATA_DIR || process.en
     }
   });
   app.use(express.json({ limit: '2mb' }));
-  app.get('/api/health', (_req, res) => res.json({ ok: true, app: 'oficina', version: '0.3.0', instanceId, database: cloud ? 'postgresql' : 'sqlite', mode: cloud ? 'cloud' : 'local' }));
+  app.get('/api/health', (_req, res) => res.json({ ok: true, app: 'oficina', version: '0.4.0', instanceId, database: cloud ? 'postgresql' : 'sqlite', mode: cloud ? 'cloud' : 'local' }));
 
   const platform = registerPlatformRoutes(app, store, resolve(dataDir), { cloud, sessionSecret });
   const business = registerBusinessRoutes(app, store, resolve(dataDir), { cloud });
@@ -73,11 +76,15 @@ export function createApp({ dataDir = process.env.OFICINA_DATA_DIR || process.en
   const attachments = registerAttachmentRoutes(app, store, resolve(dataDir));
   const operations = registerOperationsRoutes(app, store, resolve(dataDir));
   const workbooks = registerWorkbookRoutes(app, store, resolve(dataDir), { cloud });
-  const assistant = registerAssistantRoutes(app, store, resolve(dataDir), { resolveAttachments: attachments.resolveAttachments, business, workshop: workshop.service });
+  const assistant = registerAssistantRoutes(app, store, resolve(dataDir), { resolveAttachments: attachments.resolveAttachments, business, workshop: workshop.service, workbooks });
+  const account=registerAccountRoutes(app,store);
+  const agents=registerAgentRoutes(app,store,{business,workshop:workshop.service,workbooks,assistant,cloud});
+  assistant.attachAgents(agents);app.locals.agents=agents;
+  const readiness=registerReadinessRoutes(app,store);
 
   app.get('/api/state', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json(platform.filterState({ ...store.state(), ...business.state(), ...workshop.state(), ...(workbooks?.state?.() || {}), ...(assistant?.state?.() || {}), ...(operations?.state?.() || {}), ...(attachments?.state?.() || {}), ...platform.state(req), runtime: { mode: cloud ? 'cloud' : 'local', storage: cloud ? 'postgresql' : 'sqlite', uploadLimitMb: cloud ? 3 : 20 } }, req));
+    res.json(platform.filterState({ ...store.state(), ...business.state(), ...workshop.state(), ...(workbooks?.state?.() || {}), ...(assistant?.state?.() || {}), ...(operations?.state?.() || {}), ...(attachments?.state?.() || {}), ...platform.state(req), ...account.state(req), ...agents.state(), ...readiness.state(req), runtime: { mode: cloud ? 'cloud' : 'local', storage: cloud ? 'postgresql' : 'sqlite', uploadLimitMb: cloud ? 3 : 20 } }, req));
   });
   app.post('/api/quotes/:id/approve', (req, res) => res.json(store.approveQuote(req.params.id)));
   app.post('/api/quotes/:id/convert', (req, res) => res.json(store.convertQuote(req.params.id)));
@@ -145,10 +152,11 @@ if (isDirect) {
   if (!['127.0.0.1', '0.0.0.0'].includes(host)) throw new Error('HOST deve ser 127.0.0.1 ou 0.0.0.0.');
   const app = createApp();
   const server = app.listen(port, host, () => console.log(`Central da oficina disponível em http://127.0.0.1:${port} (escuta ${host})`));
-  let closing = false;
+  let closing = false,agentTickBusy=false;
+  const agentTimer=setInterval(async()=>{if(closing||agentTickBusy)return;agentTickBusy=true;try{await app.locals.agents.tick();}catch(error){console.error('Agenda de agentes: '+(error.status?error.message:'falha na execução'));}finally{agentTickBusy=false;}},30000);agentTimer.unref();
   const shutdown = () => {
     if (closing) return;
-    closing = true;
+    closing = true;clearInterval(agentTimer);
     server.close(() => { app.locals.store.close(); process.exit(0); });
   };
   process.on('SIGINT', shutdown);

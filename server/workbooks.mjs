@@ -607,6 +607,22 @@ export function createWorkbookService(store, dataDir) {
         return { workbook: saveMutation(row, data, edits, { description: 'Célula atualizada' }), sheet: sheet.name, row: dataRow, column, value };
       });
     },
+    patchCells(id, options = {}) {
+      return transaction(() => {
+        const {row,data}=read(id);checkVersion(row,options);const sheet=getSheet(data,options.sheet);
+        const headerRow=integer(options.headerRow,sheet.headerRow,0,Math.max(0,sheet.grid.length-1),'Cabeçalho');
+        if(!Array.isArray(options.cells)||!options.cells.length||options.cells.length>5000)throw fail('Cole entre 1 e 5.000 células por operação.');
+        const seen=new Set(),cells=options.cells.map(cell=>{if(!cell||typeof cell!=='object')throw fail('Célula inválida.');const r=integer(cell.row,undefined,0,WORKBOOK_LIMITS.rows-1,'Linha'),c=integer(cell.column,undefined,0,WORKBOOK_LIMITS.columns-1,'Coluna');if(r===undefined||c===undefined)throw fail('Informe linha e coluna.');const key=r+':'+c;if(seen.has(key))throw fail('Uma célula foi enviada duas vezes.');seen.add(key);if(sheet.formulaCells.some(formula=>formula.row===headerRow+r+1&&formula.column===c))throw fail('A seleção contém uma fórmula. Nenhuma célula foi alterada.',409);return{row:r,column:c,value:validateCellValue(cell.value)};});
+        const maxRow=Math.max(...cells.map(cell=>cell.row))+headerRow+1,maxColumn=Math.max(...cells.map(cell=>cell.column));
+        if(maxRow>WORKBOOK_LIMITS.rows)throw fail('A colagem excede o limite de linhas.');
+        const extendsGrid=maxRow>=sheet.grid.length||maxColumn>=columnCount(sheet);
+        if(extendsGrid&&hasFormulas(data))throw fail('Adicione linhas/colunas no Excel antes de colar além dos limites de uma pasta com fórmulas.',409);
+        const oldColumns=columnCount(sheet),columns=Math.max(oldColumns,maxColumn+1),edits=readEdits(row);
+        if(extendsGrid){while(sheet.grid.length<=maxRow)sheet.grid.push(Array(columns).fill(null));sheet.grid=sheet.grid.map(values=>Array.from({length:columns},(_,c)=>values[c]??null));for(let c=oldColumns;c<columns;c++)sheet.grid[headerRow][c]='Coluna '+(c+1);sheet.columnCount=columns;}
+        for(const cell of cells){const r=headerRow+cell.row+1;sheet.grid[r][cell.column]=cell.value;recordEdit(edits,sheet,r,cell.column,cell.value);}
+        return {workbook:saveMutation(row,data,edits,{description:cells.length+' células coladas',...(extendsGrid?{mode:'grid'}:{})}),sheet:sheet.name,updatedCells:cells.length};
+      });
+    },
     structure(id, options = {}) {
       return transaction(() => {
         const { row, data } = read(id);
@@ -798,6 +814,7 @@ export function registerWorkbookRoutes(app, store, dataDir, { cloud = false } = 
   }));
   app.get('/api/workbooks/:id', route((req, res) => res.json(service.get(req.params.id, req.query))));
   app.get('/api/workbooks/:id/versions', route((req, res) => res.json(service.versions(req.params.id))));
+  app.patch('/api/workbooks/:id/cells', route((req,res)=>res.json(service.patchCells(req.params.id,req.body||{}))));
   app.patch('/api/workbooks/:id/cell', route((req, res) => res.json(service.patchCell(req.params.id, req.body || {}))));
   app.post('/api/workbooks/:id/structure', route((req, res) => res.json(service.structure(req.params.id, req.body || {}))));
   app.post('/api/workbooks/:id/preview', route((req, res) => res.json(service.preview(req.params.id, req.body || {}))));

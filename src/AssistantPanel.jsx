@@ -4,7 +4,7 @@ import { api, money, formatDate } from './api';
 import './assistant.css';
 import ConversationResult, { SupplierOptions, SupplierRequest, SupplierResearch } from './ConversationResults.jsx';
 
-const VIEW_LABELS = { purchases:'Compras', records:'Financeiro', pos:'PDV e caixa', reports:'Relatórios', branches:'Filiais', floor:'Pista', checklists:'Checklists', productivity:'Produtividade', catalog:'Catálogo', labels:'Etiquetas', customFields:'Campos personalizados', storefront:'Loja', chat: 'Conversa', team: 'Equipe e comissões', suppliers: 'Fornecedores', services: 'Serviços', settings: 'Configurações', dashboard: 'Visão geral', quotes: 'Orçamentos', orders: 'Ordens de serviço', inventory: 'Estoque', workbooks: 'Planilhas', customers: 'Clientes', invoices: 'Notas fiscais', integrations: 'Integrações', activity: 'Atividades' };
+const VIEW_LABELS = {agents:'Agentes',account:'Minha Conta',readiness:'Checklist de implantação', purchases:'Compras', records:'Financeiro', pos:'PDV e caixa', reports:'Relatórios', branches:'Filiais', floor:'Pista', checklists:'Checklists', productivity:'Produtividade', catalog:'Catálogo', labels:'Etiquetas', customFields:'Campos personalizados', storefront:'Loja', chat: 'Conversa', team: 'Equipe e comissões', suppliers: 'Fornecedores', services: 'Serviços', settings: 'Configurações', dashboard: 'Visão geral', quotes: 'Orçamentos', orders: 'Ordens de serviço', inventory: 'Estoque', workbooks: 'Planilhas', customers: 'Clientes', invoices: 'Notas fiscais', integrations: 'Integrações', activity: 'Atividades' };
 const PROVIDER_LABELS = { local: 'Comandos locais', openai: 'OpenAI', ollama: 'Ollama', compatible: 'API compatível' };
 const STATUS_LABELS = { draft: 'Rascunho', awaiting_approval: 'Aguardando aprovação', approved: 'Aprovado', converted: 'Convertido em OS', waiting: 'Na fila', in_progress: 'Em execução', completed: 'Concluída' };
 const SUGGESTIONS = [{ label: 'Como está a oficina?', prompt: 'resumo do dia', detail: 'Veja um resumo da operação' }, { label: 'O que precisa de reposição?', prompt: 'estoque baixo', detail: 'Consulte os itens no estoque mínimo' }, { label: 'Quais são as ordens abertas?', prompt: 'listar ordens', detail: 'Acompanhe as ordens de serviço' }];
@@ -115,9 +115,10 @@ export default function AssistantPanel({ open, onClose, data, reload, notify, on
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState([]);
   const [uploading, setUploading] = useState(false);
-  const [voiceAutoSend, setVoiceAutoSend] = useState(() => localStorage.getItem('oficina-voice-send') === 'true');
+  const [voiceAutoSend, setVoiceAutoSend] = useState(() => data.account?.preferences?.voiceAutoSend ?? localStorage.getItem('oficina-voice-send') === 'true');
   const uploadRef = useRef(null);
   const pendingRequest = useRef(null);
+  useEffect(()=>{if(data.account?.preferences?.voiceAutoSend!==undefined)setVoiceAutoSend(data.account.preferences.voiceAutoSend);},[data.account?.preferences?.voiceAutoSend]);
   const [sending, setSending] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyReady, setHistoryReady] = useState(false);
@@ -247,7 +248,7 @@ export default function AssistantPanel({ open, onClose, data, reload, notify, on
       const result = await api('/api/chat', { method: 'POST', body: { message: outgoing, requestId: pendingRequest.current.id, attachmentIds: sentAttachments.map(row => row.id) } });
       if (!mounted.current) return;
       pendingRequest.current = null; setAttachments([]);
-      if (result.message) setMessages((previous) => [...previous, result.message]);
+      if (result.message) {setMessages((previous) => [...previous, result.message]);if(data.account?.preferences?.voiceReadReplies&&hasSpeech)readMessage(result.message);}
       if (result.proposal) setProposals((previous) => ({ ...previous, [result.proposal.id]: result.proposal }));
       await refreshData();
     } catch (cause) {
@@ -260,7 +261,7 @@ export default function AssistantPanel({ open, onClose, data, reload, notify, on
       sendingRef.current = false;
       if (mounted.current) { setSending(false); textareaRef.current?.focus(); }
     }
-  }, [refreshData, stopSpeech, stopVoice, attachments, uploading]);
+  }, [refreshData, stopSpeech, stopVoice, attachments, uploading, data.account?.preferences?.voiceReadReplies]);
 
   useEffect(() => {
     if (!initialMessage) { consumedInitial.current = null; return; }
@@ -401,7 +402,7 @@ export default function AssistantPanel({ open, onClose, data, reload, notify, on
         {problem && <div className="wa-error-box" role="alert"><CircleAlert size={15} /><span>{problem}</span><button type="button" onClick={() => setProblem('')} aria-label="Fechar aviso"><X size={14} /></button></div>}
         {listening && <div className="wa-listening" role="status"><span className="wa-recording-dot" />Ouvindo… fale seu comando<button type="button" onClick={stopVoice}>Parar</button></div>}
         {!listening && voiceHint && <div className="wa-voice-hint" role="status">{voiceHint}</div>}
-        <div className="voice-options"><label><input type="checkbox" checked={voiceAutoSend} onChange={event => { setVoiceAutoSend(event.target.checked); localStorage.setItem('oficina-voice-send', String(event.target.checked)); }}/><span>Enviar ao terminar de falar</span></label><span>{data.operationsSettings?.executionMode === 'confirm' ? 'Revisão antes de criar a OS' : 'Atendimento automático'}</span></div>
+        <div className="voice-options"><label><input type="checkbox" checked={voiceAutoSend} onChange={event => { setVoiceAutoSend(event.target.checked); localStorage.setItem('oficina-voice-send', String(event.target.checked));api('/api/account',{method:'PATCH',body:{preferences:{voiceAutoSend:event.target.checked}}}).then(()=>refreshData()).catch(()=>{}); }}/><span>Enviar ao terminar de falar</span></label><span>{data.operationsSettings?.executionMode === 'confirm' ? 'Revisão antes de criar a OS' : 'Atendimento automático'}</span></div>
         {attachments.length > 0 && <div className="chat-attachments">{attachments.map(attachment => <div key={attachment.id}><img src={attachment.url || `/api/attachments/${attachment.id}/content`} alt={attachment.name || 'Imagem anexada'}/><button type="button" aria-label={`Remover ${attachment.name || 'imagem'}`} onClick={() => setAttachments(previous => previous.filter(row => row.id !== attachment.id))}><X size={12}/></button></div>)}</div>}
         <input type="file" hidden ref={uploadRef} multiple accept="image/png,image/jpeg,image/webp" onChange={uploadImages}/>
         <form className={`wa-composer ${listening ? 'is-listening' : ''}`} onSubmit={(event) => { event.preventDefault(); sendMessage(draft); }}>

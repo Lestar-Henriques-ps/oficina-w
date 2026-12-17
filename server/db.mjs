@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import {matchCommissionCriterion, validateSupplierDetails} from './criteria.mjs';
 
 const COLLECTIONS = new Set(['customers', 'vehicles', 'inventory', 'quotes', 'orders', 'invoices', 'records', 'activities', 'chatMessages', 'mechanics', 'suppliers', 'supplierOffers', 'services', 'contactRequests']);
 const TABLE = { chatMessages: 'chat_messages' };
@@ -38,6 +39,12 @@ function date(value, label = 'Data') {
   const result = text(value || today(), label, { required: true, max: 10 });
   if (!/^\d{4}-\d{2}-\d{2}$/.test(result) || Number.isNaN(Date.parse(`${result}T12:00:00Z`)) || new Date(`${result}T12:00:00Z`).toISOString().slice(0, 10) !== result) fail(`${label} inválida.`);
   return result;
+}
+function imageCredits(value) {
+  if(value===undefined||value===null)return null;
+  object(value);const sourceUrl=text(value.sourceUrl,'Origem da imagem',{required:true,max:1500});
+  try{const url=new URL(sourceUrl);if(url.protocol!=='https:'||url.username||url.password)throw new Error();}catch{fail('A origem da imagem deve ser um endereço HTTPS.');}
+  return{sourceUrl,author:text(value.author,'Autor',{required:true,max:180}),license:text(value.license,'Licença',{required:true,max:100}),illustrative:value.illustrative===true};
 }
 function document(value) {
   const result = text(value, 'CPF/CNPJ', { max: 25 }).replace(/[.\-\/\s]/g, '');
@@ -104,16 +111,17 @@ export function calculateCommissionSummary(store, input) {
     const costKnown = item.kind === 'service' || item.costKnown === true;
     const partsCost = item.kind === 'part' ? money(unitCost * item.quantity) : 0;
     if (!costKnown) warnings.push(`Custo de “${item.description}” não informado; o resultado da oficina está superestimado.`);
-    const productPercent = inventory?.commissionPercent ?? rules.productPercent;
+    const conditional = matchCommissionCriterion(store.getSetting('operationsConfig')?.commissionCriteria, {input,item,inventory,service,netRevenue,mechanic});
+    const productPercent = conditional?.productPercent ?? inventory?.commissionPercent ?? rules.productPercent;
     const serviceOverrides = service?.commissionMode && service.commissionMode !== 'inherit';
-    const servicePercent = serviceOverrides ? service.commissionPercent ?? rules.servicePercent : rules.servicePercent;
-    const hourlyRate = serviceOverrides ? service.hourlyRate ?? rules.hourlyRate : rules.hourlyRate;
-    const mode = serviceOverrides ? service.commissionMode : rules.serviceMode;
+    const servicePercent = conditional?.servicePercent ?? (serviceOverrides ? service.commissionPercent ?? rules.servicePercent : rules.servicePercent);
+    const hourlyRate = conditional?.hourlyRate ?? (serviceOverrides ? service.hourlyRate ?? rules.hourlyRate : rules.hourlyRate);
+    const mode = conditional?.serviceMode ?? (serviceOverrides ? service.commissionMode : rules.serviceMode);
     const productCommission = mechanic && item.kind === 'part' ? money(netRevenue * productPercent / 100) : 0;
     const serviceCommission = mechanic && item.kind === 'service' && ['percent', 'both'].includes(mode) ? money(netRevenue * servicePercent / 100) : 0;
     const hourCommission = mechanic && item.kind === 'service' && ['hourly', 'both'].includes(mode) ? money((item.hours || 0) * hourlyRate) : 0;
     if (mechanic && item.kind === 'service' && ['hourly', 'both'].includes(mode) && !item.hours) warnings.push(`Informe as horas de “${item.description}” para calcular a comissão por hora.`);
-    return { itemId: item.id || null, description: item.description, kind: item.kind, quantity: item.quantity, grossRevenue: item.total, discount: discounts[index], netRevenue, unitCost, partsCost, costKnown, hours: item.hours || 0, productCommission, serviceCommission, hourCommission, totalCommission: money(productCommission + serviceCommission + hourCommission), appliedRules: { productPercent, servicePercent, hourlyRate, serviceMode: mode } };
+    return { itemId: item.id || null, description: item.description, kind: item.kind, quantity: item.quantity, grossRevenue: item.total, discount: discounts[index], netRevenue, unitCost, partsCost, costKnown, hours: item.hours || 0, productCommission, serviceCommission, hourCommission, totalCommission: money(productCommission + serviceCommission + hourCommission), appliedRules: { productPercent, servicePercent, hourlyRate, serviceMode: mode, ...(conditional ? {criterionId:conditional.id,criterionName:conditional.name} : {}) } };
   });
   const sum = (key, kind) => money(lines.filter((line) => !kind || line.kind === kind).reduce((total, line) => total + line[key], 0));
   const revenue = money(input.total ?? sum('netRevenue'));
@@ -325,11 +333,11 @@ export function createStore(dataDir) {
         if (!/^[A-Z0-9]{5,10}$/.test(plate)) fail('Informe uma placa válida.');
         const year = input.year === undefined || input.year === '' || input.year === null ? null : number(input.year, 'Ano', { min: 1900, max: new Date().getUTCFullYear() + 2 });
         if (year !== null && !Number.isInteger(year)) fail('Ano deve ser inteiro.');
-        value = { ...base, customerId, plate, make: text(input.make, 'Marca', { max: 100 }), model: text(input.model, 'Modelo', { required: true, max: 150 }), color: text(input.color, 'Cor', {max:80}), fuel: text(input.fuel, 'Combustível', {max:100}), imageIds: ids(input.imageIds, 'Imagens do veículo'), year, km: number(input.km, 'Quilometragem', { fallback: 0, max: 10000000 }) };
+        value = { ...base, customerId, plate, make: text(input.make, 'Marca', { max: 100 }), model: text(input.model, 'Modelo', { required: true, max: 150 }), color: text(input.color, 'Cor', {max:80}), fuel: text(input.fuel, 'Combustível', {max:100}), imageIds: ids(input.imageIds, 'Imagens do veículo'), imageCredits: imageCredits(input.imageCredits), year, km: number(input.km, 'Quilometragem', { fallback: 0, max: 10000000 }) };
       } else if (collection === 'inventory') {
         const supplierId = text(input.supplierId, 'Fornecedor vinculado');
         if (supplierId) get('suppliers', supplierId);
-        value = { ...base, sku: text(input.sku, 'Código/SKU', { required: true, max: 100 }).toUpperCase(), name: text(input.name, 'Nome do item', { required: true, max: 250 }), category: text(input.category, 'Categoria', { max: 100 }), quantity: number(input.quantity, 'Quantidade', { fallback: 0, max: 1e9 }), minQuantity: number(input.minQuantity, 'Estoque mínimo', { fallback: 0, max: 1e9 }), unit: text(input.unit || 'un', 'Unidade', { max: 20 }), cost: money(number(input.cost, 'Custo', { fallback: 0, max: 1e9 })), costKnown: Object.hasOwn(payload, 'costKnown') ? payload.costKnown === true : Object.hasOwn(payload, 'cost') && payload.cost !== undefined && payload.cost !== null && payload.cost !== '' ? true : Boolean(old && old.costKnown !== false), salePrice: money(number(input.salePrice, 'Preço de venda', { fallback: 0, max: 1e9 })), location: text(input.location, 'Localização', { max: 150 }), supplier: text(input.supplier, 'Fornecedor', { max: 200 }), supplierId: supplierId || null, imageIds: ids(input.imageIds, 'Imagens da peça'), commissionPercent: optionalNumber(input.commissionPercent, 'Comissão da peça', { max: 100 }) };
+        value = { ...base, sku: text(input.sku, 'Código/SKU', { required: true, max: 100 }).toUpperCase(), name: text(input.name, 'Nome do item', { required: true, max: 250 }), category: text(input.category, 'Categoria', { max: 100 }), quantity: number(input.quantity, 'Quantidade', { fallback: 0, max: 1e9 }), minQuantity: number(input.minQuantity, 'Estoque mínimo', { fallback: 0, max: 1e9 }), unit: text(input.unit || 'un', 'Unidade', { max: 20 }), cost: money(number(input.cost, 'Custo', { fallback: 0, max: 1e9 })), costKnown: Object.hasOwn(payload, 'costKnown') ? payload.costKnown === true : Object.hasOwn(payload, 'cost') && payload.cost !== undefined && payload.cost !== null && payload.cost !== '' ? true : Boolean(old && old.costKnown !== false), salePrice: money(number(input.salePrice, 'Preço de venda', { fallback: 0, max: 1e9 })), location: text(input.location, 'Localização', { max: 150 }), supplier: text(input.supplier, 'Fornecedor', { max: 200 }), supplierId: supplierId || null, imageIds: ids(input.imageIds, 'Imagens da peça'), imageCredits: imageCredits(input.imageCredits), commissionPercent: optionalNumber(input.commissionPercent, 'Comissão da peça', { max: 100 }) };
         if (!old || Object.hasOwn(payload, 'quantity')) {
           const branchId = validateBranch(payload.branchId);
           const branchQuantity = value.quantity;
@@ -343,7 +351,7 @@ export function createStore(dataDir) {
       } else if (collection === 'suppliers') {
         const email = text(input.email, 'E-mail', { max: 254 });
         if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail('Informe um e-mail válido.');
-        value = { ...base, name: text(input.name, 'Nome do fornecedor', { required: true, max: 200 }), phone: text(input.phone, 'Telefone', { max: 40 }), email, website: url(input.website, 'Site do fornecedor'), notes: text(input.notes, 'Observações', { max: 2000 }), active: input.active !== false };
+        value = { ...base, ...validateSupplierDetails(input, list('suppliers'), id), name: text(input.name, 'Nome do fornecedor', { required: true, max: 200 }), email: email.toLowerCase(), website: url(input.website, 'Site do fornecedor'), notes: text(input.notes, 'Observações', { max: 2000 }), active: input.active !== false };
       } else if (collection === 'supplierOffers') {
         const supplierId = text(input.supplierId, 'Fornecedor', { required: true });
         get('suppliers', supplierId);

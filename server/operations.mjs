@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { DomainError, calculateCommissionSummary } from './db.mjs';
 import { createOrderPdf } from './order-pdf.mjs';
+import {validateCommissionCriteria} from './criteria.mjs';
 
 const now = () => new Date().toISOString();
 const normalize = (value) => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().replace(/\s+/g, ' ');
@@ -8,7 +9,7 @@ const money = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 10
 const amount = (value) => Number(value || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 const fail = (message, status = 400, details) => { throw new DomainError(message, status, details); };
 const isObject = (value) => value && typeof value === 'object' && !Array.isArray(value);
-const DEFAULT_CONFIG = Object.freeze({ executionMode: 'automatic', commission: { productPercent: 0, servicePercent: 0, hourlyRate: 0, serviceMode: 'percent' }, autoPrepareInvoice: false, supplierRanking: 'price' });
+const DEFAULT_CONFIG = Object.freeze({ executionMode: 'automatic', commission: { productPercent: 0, servicePercent: 0, hourlyRate: 0, serviceMode: 'percent' }, autoPrepareInvoice: false, supplierRanking: 'price', commissionCriteria: [] });
 
 function text(value, label, { required = false, max = 500 } = {}) {
   if (value == null) value = '';
@@ -56,6 +57,7 @@ export function saveOperationsConfig(store, input) {
     },
     autoPrepareInvoice: next.autoPrepareInvoice,
     supplierRanking: next.supplierRanking,
+    commissionCriteria: validateCommissionCriteria(store, next.commissionCriteria || []),
   };
   return store.transaction(() => {
     store.setSetting('operationsConfig', config);
@@ -213,7 +215,7 @@ export function previewIntake(store, payload) {
   const discount = money(number(payload.discount, 'Desconto', { fallback: 0, max: subtotal }));
   const total = money(subtotal - discount);
   const notes = text(payload.notes, 'Observações', { max: 5000 });
-  const summary = calculateOrderSummary(store, { mechanic, items, subtotal, discount, total });
+  const summary = calculateOrderSummary(store, { mechanic, items, subtotal, discount, total, branchId });
   const stock = stockForItems(store, items, vehicle ? [vehicle.make, vehicle.model, vehicle.plate].filter(Boolean).join(' ') : '', undefined, branchId);
   const shortages = stock.filter((item) => item.shortage > 0);
   const warnings = [...summary.warnings];

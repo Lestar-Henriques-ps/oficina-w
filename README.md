@@ -2,9 +2,41 @@
 
 Central de operação para oficinas, com **conversa por voz, texto e imagens** como tela principal. Reúne atendimento, OS em PDF, estoque por filial, compras, financeiro, PDV, comissões, pista, checklists, produtividade, clientes e planilhas editáveis.
 
-## Expansão operacional — 0.3.0
+## Experiência e agentes — 0.4.0
 
-A identidade visual existente foi preservada. O menu começa nas seções, tem um único controle de recolher no rodapé e o botão de expandir no topo. As configurações usam a largura disponível e a biblioteca de planilhas fica recolhida por padrão.
+O botão de recolher **e** expandir fica no rodapé da barra lateral. Principal permanece aberto; Gestão, Cadastros e Configurações podem ser recolhidos separadamente. Na barra reduzida, as seções têm acesso por painel flutuante. **Minha Conta** fica no canto superior direito, com perfil, aparência, página inicial, filial, densidade, voz, imagens e acesso às regras da oficina.
+
+- OS: foto à direita, identificação e serviços à esquerda, placa/cor em destaque e data/valor no rodapé.
+- Estoque: fotos, lista/cards, filtros próprios com teclado, ordenação e saldos por filial.
+- Planilhas: faixa Página Inicial / Inserir / Dados / Arquivo, barra de valores, edição com Enter, colagem tabulada de até 5.000 células, versões e abas na base. O download **Baixar XLSX** contém a versão atual; **Arquivo original** preserva a entrada.
+- Comissões: critérios por mecânico, serviço, filial, categoria, receita líquida da linha e horas. Maior prioridade vence; critérios não se acumulam e OS existentes preservam a regra aplicada.
+- Fornecedores: documento opcional com dígitos verificadores, CPF/CNPJ numérico e CNPJ alfanumérico, telefone com DDD e contato. A validação de formato não comprova situação cadastral.
+- [Checklist de implantação](docs/Checklist-Oficina.md): disponível também em Configurações, com situação, responsável, observações, links para contas e download atualizado.
+
+### Agentes
+
+Cinco especialidades iniciais: **Reposição de estoque**, **Financeiro e caixa**, **Acompanhamento de serviços**, **Comissões da equipe** e **Conferência de planilhas**. Cada agente tem escopo, instruções, opção de IA, agenda e histórico. Os agentes usam os registros reais; suas análises locais funcionam sem chave de IA.
+
+O agente de reposição considera disponível, reservas, demanda de OS e compras pendentes; compara até três fornecedores com cotações cadastradas e prepara propostas. Os pedidos são criados após confirmar no chat. Mudanças nos dados invalidam a análise usada para preparar compras. Nenhuma mensagem, compra externa, pagamento ou emissão fiscal ocorre automaticamente.
+
+A interpretação opcional usa a IA configurada na própria Oficina. O modo de análise restringe ferramentas de gravação também no servidor. A conferência de planilha cobre as primeiras 200 linhas da aba; a IA recebe uma amostra de até 60 linhas. Limites aparecem no relatório.
+
+Agenda: execução manual, a cada hora ou diária. **Docker:** o processo verifica a agenda a cada 30 segundos enquanto está ligado. **Prévia Vercel:** o navegador verifica a agenda a cada minuto enquanto o aplicativo está aberto. Execução permanente na nuvem depende do worker listado no checklist. Credenciais e assinaturas de chats externos não são criadas nem conectadas automaticamente.
+
+Comandos locais adicionais:
+
+```text
+agentes
+executar agente Reposição de estoque
+executar agente Financeiro e caixa
+planilhas
+```
+
+Em **Conexões**, os atalhos OpenRouter e Ollama preenchem o tipo/endereço do provedor. Informe o modelo, a credencial quando necessária e teste a conexão. Não é necessário Codex para operar a aplicação.
+
+## Operação integrada
+
+A identidade visual existente foi preservada. O menu começa nas seções e mantém os controles de recolher e expandir no mesmo rodapé. As configurações usam a largura disponível e a biblioteca de planilhas fica recolhida por padrão.
 
 | Área | Fluxo disponível |
 | --- | --- |

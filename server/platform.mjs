@@ -95,7 +95,7 @@ export function registerPlatformRoutes(app, store, dataDir, { cloud = false, ses
   function filterState(value, req) {
     const role = req?.oficinaIdentity?.role;
     let result = { ...value, activities: filterActivities(value.activities, role) };
-    if (!canUseAssistant(role)) result = { ...result, chatMessages: [], proposals: [] };
+    if (!canUseAssistant(role)) result = { ...result, chatMessages: [], proposals: [], agents: {items:[],runs:[],templates:[]} };
     if (role === 'operator') {
       const financial = financialWorkbookIds();
       result = { ...result, records: [], invoices: [], business: { branches: (value.business?.branches || []).map(({ id, name, active }) => ({ id, name, active })) }, workbooks: (value.workbooks || []).filter(row => row.accessCategory !== 'financial' && !financial.has(row.id)), dashboard: { ...value.dashboard, cashBalance: 0 } };
@@ -149,8 +149,8 @@ export function registerPlatformRoutes(app, store, dataDir, { cloud = false, ses
       if (identity.role === 'integration' && !integrationRoute) fail('A credencial só pode acessar a API de integração.', 403);
       const write = !['GET', 'HEAD'].includes(req.method);
       const readOnlyPost = req.method === 'POST' && (/^\/(?:workshop\/labels\/pdf|operations\/intake\/preview|operations\/suppliers\/search)$/.test(path) || /^\/workbooks\/[^/]+\/preview$/.test(path));
-      if (write && identity.role === 'viewer' && !readOnlyPost) fail('Seu perfil permite apenas consultas.', 403);
-      if (!canUseAssistant(identity.role) && /^\/(?:chat|actions|chatmessages)(?:\/|$)/.test(path)) fail('O histórico e as ações do assistente são reservados a administradores e gestores.', 403);
+      if (write && identity.role === 'viewer' && !readOnlyPost && !(path === '/account' && req.method === 'PATCH') && !(path === '/account/password' && req.method === 'POST')) fail('Seu perfil permite apenas consultas.', 403);
+      if (!canUseAssistant(identity.role) && /^\/(?:agents|chat|actions|chatmessages)(?:\/|$)/.test(path)) fail('O histórico e as ações do assistente são reservados a administradores e gestores.', 403);
       if (identity.role === 'operator') {
         const restrictedModule = /^\/(?:business|settings|integrations|platform|maintenance|records|invoices)(?:\/|$)/.test(path);
         const restrictedExport = /^\/(?:export|workbooks\/export)\/(?:records|invoices)(?:\/|$)/.test(path) || /^\/orders\/[^/]+\/invoice$/.test(path);
@@ -174,6 +174,18 @@ export function registerPlatformRoutes(app, store, dataDir, { cloud = false, ses
       }
       next();
     } catch (error) { next(error); }
+  });
+
+  app.post('/api/account/password', (req,res,next) => {
+    try {
+      const identity=req.oficinaIdentity;
+      if(identity.id==='owner')fail('A senha geral é administrada no ambiente da Oficina. Crie seu usuário individual em Usuários para ter uma senha pessoal.',409);
+      const user=users().find(row=>row.id===identity.id&&row.active);
+      if(!user||!checkPassword(req.body?.currentPassword,user.passwordHash))fail('A senha atual está incorreta.',401);
+      const updated={...user,passwordHash:passwordHash(req.body?.newPassword),version:(user.version||0)+1,updatedAt:now()};
+      store.raw.prepare('UPDATE platform_users SET data=? WHERE id=?').run(JSON.stringify(updated),user.id);
+      setSession(res,updated,{clearMaster:true});res.json({ok:true,message:'Senha atualizada. As outras sessões deste usuário foram encerradas.'});
+    }catch(error){next(error);}
   });
 
   app.get('/api/platform/users', (req, res) => { assertAdmin(req); res.json({ users: users().map(publicUser), roles: ACCESS_ROLES }); });

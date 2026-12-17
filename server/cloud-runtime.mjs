@@ -305,7 +305,7 @@ export function createCloudHandler(createApp, { env = process.env, pool: supplie
       const publicRoute = req.method === 'GET' && (pathname === '/api/public/catalog' || /^\/api\/public\/catalog\/images\/[a-zA-Z0-9-]+$/.test(pathname)) || req.method === 'POST' && pathname === '/api/public/shop-orders';
       const integrationRoute = pathname.startsWith('/api/v1/') && /^Bearer\s+ofc_[a-zA-Z0-9_-]+$/i.test(String(req.headers.authorization || ''));
       if (pathname === '/api/auth/session' && req.method === 'GET' && (authenticated || !namedSession)) return json(res, 200, { required: true, authenticated, workshop: 'Oficina' });
-      if (pathname === '/api/health' && req.method === 'GET') return json(res, 200, { ok: true, app: 'oficina', version: '0.3.0', mode: 'cloud', database: 'postgresql', configured: true });
+      if (pathname === '/api/health' && req.method === 'GET') return json(res, 200, { ok: true, app: 'oficina', version: '0.4.0', mode: 'cloud', database: 'postgresql', configured: true });
       if (pathname === '/api/auth/logout' && req.method === 'POST') {
         res.setHeader('Set-Cookie', [`${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`, '__Host-oficina_user=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0']);
         return json(res, 200, { required: true, authenticated: false });

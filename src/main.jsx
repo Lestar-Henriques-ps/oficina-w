@@ -9,4 +9,5 @@ import './styles.css';
 import './pwr-interface.css';
 import './oficina.css';
 import './refinements.css';
+import './experience.css';
 createRoot(document.getElementById('root')).render(<React.StrictMode>{location.pathname.replace(/\/$/,'')==='/loja'?<PublicStorefront/>:<AuthGate><App/></AuthGate>}</React.StrictMode>);
